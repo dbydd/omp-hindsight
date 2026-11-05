@@ -270,6 +270,23 @@ describe("config: 解析与默认值", () => {
     expect(config.strip).toBeNull();
   });
 
+  test("timeoutMs, recallTimeoutMs, injectTimeoutMs 支持显式设置为 0（允许无限等）", () => {
+    const parsed = parseConfig({
+      baseUrl: "http://127.0.0.1:8888",
+      timeoutMs: 0,
+      recallTimeoutMs: 0,
+      injectTimeoutMs: 0,
+      banks: [
+        { id: "test", bankId: "test", retain: { scopes: "per_tag" } },
+      ],
+    });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.config.timeoutMs).toBe(0);
+    expect(parsed.config.recallTimeoutMs).toBe(0);
+    expect(parsed.config.injectTimeoutMs).toBe(0);
+  });
+
   test("bank 级默认值来自 banks[] 的登记项", () => {
     const config = loadConfig();
     const vault = config.banks[0];

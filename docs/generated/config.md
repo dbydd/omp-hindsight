@@ -8,7 +8,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | `baseUrl` | global | string | 必填 | — | — | — |
 | `apiKeyEnvVar` | global | string | 可选 | HINDSIGHT_API_KEY | — | — |
-| `timeoutMs` | global | number | 可选 | 30000 | 毫秒，HTTP 单次请求上限 | — |
+| `timeoutMs` | global | number | 可选 | 30000 | 毫秒，HTTP 单次请求上限；0 为无限等 | — |
 | `enabled` | global | boolean | 可选 | true | false 时插件静止，不注册工具与路由 | — |
 | `promptPack` | global | string | 可选 | default | 提示词资源包名称或本地相对/绝对路径 | — |
 | `banks` | global | json | 必填 | — | — | — |
@@ -44,11 +44,11 @@
 | `recallRerankCandidateLimit` | global | number | 可选 | 20 | 送进 judge 重排的候选上限；判定答案空间随候选数线性变大 | — |
 | `recallAntiPatternLimit` | global | number | 可选 | 5 | 反向踩坑通道最多注入条数 | — |
 | `recallPreviewChars` | global | number | 可选 | 600 | 候选与命中事实的摘要长度 | — |
-| `recallTimeoutMs` | global | number | 可选 | 10000 | — | — |
+| `recallTimeoutMs` | global | number | 可选 | 10000 | 自动召回单次检索超时毫秒；0 为无限等 | — |
 | `recallMode` | global | string | 可选 | every-turn | every-turn \\| every-n-turns \\| explicit-only | — |
 | `recallEveryNTurns` | global | number | 可选 | 5 | recallMode=every-n-turns 时生效 | — |
 | `recallMinIntervalMs` | global | number | 可选 | 0 | 两次 recall 的最小间隔毫秒 | — |
-| `injectTimeoutMs` | global | number | 可选 | 7000 | context 注入路径的总超时，超时本轮放弃注入 | — |
+| `injectTimeoutMs` | global | number | 可选 | 7000 | context 注入路径的总超时毫秒，超时本轮放弃注入；0 为无限等 | — |
 | `autoRecallTypes` | global | string[] | 可选 | `observation` | — | — |
 | `recallPreferObservations` | global | boolean | 可选 | true | — | — |
 | `recallQueryPreamble` | global | string | 可选 | omp coding task memory lookup. | — | — |

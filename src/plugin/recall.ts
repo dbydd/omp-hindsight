@@ -370,7 +370,9 @@ export async function performAdaptiveRecall(
 }
 
 async function recallBank(runtime: HindsightPluginRuntime, bank: BankConfig, query: string): Promise<BankHit[]> {
-  const signal = AbortSignal.timeout(Math.max(1, runtime.config.recallTimeoutMs));
+  const signal = runtime.config.recallTimeoutMs > 0
+    ? AbortSignal.timeout(runtime.config.recallTimeoutMs)
+    : undefined;
   const [main, antiPatterns] = await Promise.all([
     sendRecall(runtime, bank, query, signal, false),
     runtime.config.recallAntiPatternGuard
@@ -397,7 +399,7 @@ async function sendRecall(
   runtime: HindsightPluginRuntime,
   bank: BankConfig,
   query: string,
-  signal: AbortSignal,
+  signal: AbortSignal | undefined,
   antiPattern: boolean,
 ): Promise<BankHit[]> {
   const scope =

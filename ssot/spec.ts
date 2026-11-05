@@ -260,7 +260,7 @@ const CONFIG_KEYS_LITERAL = {
   baseUrl:                    { scope: "global", type: "string", required: true },
   apiKeyEnvVar:               { scope: "global", type: "string", default: "HINDSIGHT_API_KEY" },
   // 客户端行为（对齐 pi-hindsight 的成熟参数设计）
-  timeoutMs:                  { scope: "global", type: "number", default: 30000, constraint: "毫秒，HTTP 单次请求上限" },
+  timeoutMs:                  { scope: "global", type: "number", default: 30000, constraint: "毫秒，HTTP 单次请求上限；0 为无限等" },
   enabled:                    { scope: "global", type: "boolean", default: true, constraint: "false 时插件静止，不注册工具与路由" },
   // 提示词：名称到全局覆盖根找同名目录，路径按 cwd 解析；内置包始终是底座
   promptPack:                 { scope: "global", type: "string", default: "default", constraint: "提示词资源包名称或本地相对/绝对路径" },
@@ -300,11 +300,11 @@ const CONFIG_KEYS_LITERAL = {
   recallRerankCandidateLimit: { scope: "global", type: "number", default: 20, constraint: "送进 judge 重排的候选上限；判定答案空间随候选数线性变大" },
   recallAntiPatternLimit:     { scope: "global", type: "number", default: 5, constraint: "反向踩坑通道最多注入条数" },
   recallPreviewChars:         { scope: "global", type: "number", default: 600, constraint: "候选与命中事实的摘要长度" },
-  recallTimeoutMs:            { scope: "global", type: "number", default: 10000 },
+  recallTimeoutMs:            { scope: "global", type: "number", default: 10000, constraint: "自动召回单次检索超时毫秒；0 为无限等" },
   recallMode:                 { scope: "global", type: "string", default: "every-turn", constraint: "every-turn | every-n-turns | explicit-only" },
   recallEveryNTurns:          { scope: "global", type: "number", default: 5, constraint: "recallMode=every-n-turns 时生效" },
   recallMinIntervalMs:        { scope: "global", type: "number", default: 0, constraint: "两次 recall 的最小间隔毫秒" },
-  injectTimeoutMs:            { scope: "global", type: "number", default: 7000, constraint: "context 注入路径的总超时，超时本轮放弃注入" },
+  injectTimeoutMs:            { scope: "global", type: "number", default: 7000, constraint: "context 注入路径的总超时毫秒，超时本轮放弃注入；0 为无限等" },
   autoRecallTypes:            { scope: "global", type: "string[]", default: ["observation"] },
   recallPreferObservations:   { scope: "global", type: "boolean", default: true },
   recallQueryPreamble:        { scope: "global", type: "string", default: "omp coding task memory lookup." },

@@ -303,6 +303,7 @@ function recallAllowed(ctx: ExtensionContext, config: HindsightConfig): boolean 
  * 注入预算：recall 是若干次网络往返加一次判定，再慢也不能拖住宿主的下一个 step。
  * 只 race 不 abort——recall 内部有自己的 `recallTimeoutMs`，这里兜的是总时长；
  * 预算先到时，晚到的失败也不能冒成未处理的拒绝。
+ * budgetMs <= 0 时表示不设超时，直接等待目标 Promise 完成。
  */
 async function withinBudget<T>(work: Promise<T>, budgetMs: number): Promise<T | undefined> {
   if (!Number.isFinite(budgetMs) || budgetMs <= 0) return work;

@@ -292,7 +292,7 @@ export function createDecomposerPort(
           // 结果只剩空数组，等于每次都走本地切分。但 `magpie/group/*` 这类路由模型
           // 仍会思考约 1200 token，所以预算按实测留到 3000。
           disableReasoning: true,
-          signal: AbortSignal.timeout(config.timeoutMs),
+          signal: config.timeoutMs > 0 ? AbortSignal.timeout(config.timeoutMs) : undefined,
         },
       );
       if (response.stopReason === "error" || response.stopReason === "length") {

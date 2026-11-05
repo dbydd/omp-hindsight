@@ -361,8 +361,9 @@ export function stopRuntime(): void {
 export async function probeRuntime(runtime: HindsightPluginRuntime | undefined = active): Promise<RuntimeStatus> {
   if (runtime === undefined) return { healthy: false, error: "运行时未装配" };
   try {
+    const signal = runtime.config.timeoutMs > 0 ? AbortSignal.timeout(runtime.config.timeoutMs) : undefined;
     const version = await runtime.client.getVersion({
-      signal: AbortSignal.timeout(runtime.config.timeoutMs),
+      signal,
     });
     runtime.status = { healthy: true, version: version.api_version };
   } catch (error) {
