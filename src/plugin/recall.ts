@@ -13,6 +13,7 @@ import type { RecallOptions } from "../core/client.ts";
 import { decideInjection, type ChoiceQuestion, type ExecutionEnv, type JudgePort } from "../core/judge.ts";
 import { buildPath } from "../core/paths.ts";
 import type { PromptPack } from "../core/prompt-pack.ts";
+import { filterByAnchors, reciprocalRankFusion, type ScoredCandidate } from "../core/rank.ts";
 import type { BankConfig, HindsightConfig, InternalPath, TagsMatch } from "../core/types.ts";
 import type { HindsightPluginRuntime } from "./runtime.ts";
 
@@ -215,6 +216,10 @@ interface BankHit {
   readonly antiPattern: boolean;
 }
 
+function toScoredCandidate(hit: BankHit): ScoredCandidate & { readonly hit: BankHit } {
+  return { id: hit.id, bankId: hit.bank.id, text: hit.text, score: hit.score, hit };
+}
+
 // ─────────────────────────────────────────────────────────────
 // 日志：入口装配时接上宿主 logger，避免自动路径静默失败
 // ─────────────────────────────────────────────────────────────
@@ -293,23 +298,36 @@ export async function performAdaptiveRecall(
 
     // 先剔掉本会话已经注入过的：判据里「模型已在用同一条」是推理，这里是事实。
     const unique = dedupe(hits).filter((hit) => options.excludeIds?.has(hit.id) !== true);
-    const regular = unique.filter((hit) => !hit.antiPattern);
     const antiPatterns = unique
       .filter((hit) => hit.antiPattern)
       .slice(0, Math.max(0, config.recallAntiPatternLimit));
+    // 没有注入判定时，用确定性的词法锚点门禁顶替它：只保留与查询共享至少
+    // `recallProgrammaticMinSharedTerms` 个实词锚点的候选。锚点取查询而不是任务上下文——
+    // 上下文有数万字，任何候选都能撞上一两个词，门禁会形同虚设。
+    const minShared = config.recallInjectJudge ? 0 : Math.max(0, config.recallProgrammaticMinSharedTerms);
+    const regular = filterByAnchors(
+      unique.filter((hit) => !hit.antiPattern),
+      trimmed,
+      minShared,
+    );
     const banksWithHits = new Set(regular.map((hit) => hit.bank.id));
     const topK = Math.max(1, config.recallTopK);
 
     // 单库不重排的前提是"只有一列候选，按分数取前 K 条就够了"。两种情况会打破它：
     // 候选来自多个库（各库分数不可比，得统一到同一把尺上），或者单库候选数超过 K
     // （此时的截断本身就是一次取舍，而取舍正是 judge 的活）。后一种只有在有任务上下文时
-    // 才值得花一次判定：没有上下文，judge 看到的并不比分数排序多。
-    const needsRerank = banksWithHits.size > 1 || (context !== null && regular.length > topK);
+    // 才值得花一次判定。更重要的是：只有候选总数多于 topK 真正需要截断淘汰时才值得花一次判定，
+    // 候选总数本就不足 topK 时直接通过 RRF 融合或分数排序即可，避免无谓消耗一次 LLM judge。
+    const needsRerank =
+      config.recallRerankJudge &&
+      regular.length > topK && (banksWithHits.size > 1 || context !== null);
     const chosen =
       regular.length === 0
         ? []
         : needsRerank
           ? (await rerank(config, runtime.promptPack, trimmed, regular, judgePort, context)).slice(0, topK)
+          : banksWithHits.size > 1
+            ? reciprocalRankFusion(regular.map(toScoredCandidate)).map((c) => c.hit).slice(0, topK)
           : byScore(regular).slice(0, topK);
 
     const pooled = [...chosen, ...antiPatterns];
@@ -491,15 +509,30 @@ async function rerank(
     throw new Error(`judge 答出了 candidate_rerank 选项集之外的 ${answer.choice}（INV-4）`);
   }
 
-  return [...indexed.entries()]
-    .map(([option, hit]) => ({
-      hit,
-      // 被选中的那一项用答案自身的置信度兜底：不是每个后端都会在 probabilities 里回填它。
-      confidence: answer.probabilities[option] ?? (option === answer.choice ? answer.confidence : 0),
-    }))
-    .filter((entry) => entry.confidence >= config.judgeAmbiguousConfidence)
-    .sort((left, right) => right.confidence - left.confidence)
-    .map((entry) => entry.hit);
+  // 置信度低于歧义阈值时，说明重排模型犹豫不决，按 failure mode 回落到原始检索分数，绝不将候选集清空
+  if (answer.confidence < config.judgeAmbiguousConfidence) {
+    return byScore(hits);
+  }
+
+  const selectedHit = indexed.get(answer.choice);
+  const remaining = candidates.filter((c) => c !== selectedHit);
+
+  const probEntries = Object.entries(answer.probabilities);
+  if (probEntries.length > 0) {
+    remaining.sort((left, right) => {
+      const leftOpt = [...indexed.entries()].find(([, h]) => h === left)?.[0];
+      const rightOpt = [...indexed.entries()].find(([, h]) => h === right)?.[0];
+      const leftConf = leftOpt !== undefined ? (answer.probabilities[leftOpt] ?? 0) : 0;
+      const rightConf = rightOpt !== undefined ? (answer.probabilities[rightOpt] ?? 0) : 0;
+      return rightConf - leftConf;
+    });
+  } else {
+    remaining.sort((left, right) => right.score - left.score);
+  }
+
+  return selectedHit !== undefined
+    ? [selectedHit, ...remaining]
+    : byScore(hits);
 }
 
 function byScore(hits: readonly BankHit[]): BankHit[] {

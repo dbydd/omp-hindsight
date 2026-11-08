@@ -110,13 +110,15 @@ export function registerLifecycle(pi: ExtensionAPI): void {
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    // `revive` 的 prompt 是空的：被唤醒的子代理不触发自动召回。
+    // `revive` 的 prompt 是空的：被唤醒的子代理不触发自动召回
     if (event.reason !== "prompt") return;
     const runtime = getRuntime();
     if (runtime === undefined) return;
     const config = runtime.config;
     if (!triggerSwitches(config).prompt) return;
     if (!recallAllowed(ctx, config)) return;
+
+    if (isTrivialPrompt(event.prompt)) return;
 
     try {
       if (!passRecallGate(config)) return;
@@ -128,28 +130,41 @@ export function registerLifecycle(pi: ExtensionAPI): void {
       if (built.query.trim().length === 0) return;
       // 报错是明确的焦点位移，永不被防抖吞掉。
       if (!built.isError && debounce?.unchanged(built.query) === true) return;
-
-      const message = await withinBudget(
-        performAdaptiveRecall(runtime, built.query, createJudgePort(ctx), {
-          taskContext: built.taskContext,
-          trigger: "prompt",
-          injectedThisSession,
-          excludeIds: injectedIds,
-          env: { role: ctx.agent.name, isReadonly: ctx.agent.kind === "sub" },
-        }),
-        config.injectTimeoutMs,
-      );
-      if (message === undefined) return;
       lastRecallAt = Date.now();
-      injectedThisSession += 1;
-      recordInjected(message);
-      // 返回的消息会被持久化并显示在 TUI；`display` 由 `persistDisplay` 决定是否留在正文里。
-      return {
-        message:
-          typeof message === "string"
-            ? { content: message, display: config.persistDisplay }
-            : { ...message, display: config.persistDisplay },
-      };
+
+      // before_agent_start 是同步阻塞的：如果在这里 await 检索与判定，
+      // 用户发消息或撤回重试时会被网络往返卡死。
+      // 改为 fire-and-forget 后台异步执行，钩子立即返回（0ms 交互延迟）；
+      // 检索完成后通过 deliverAs: "aside" 在 Agent 思考的下一个 step 边界平滑注入。
+      void (async () => {
+        try {
+          const message = await withinBudget(
+            performAdaptiveRecall(runtime, built.query, createJudgePort(ctx), {
+              taskContext: built.taskContext,
+              trigger: "prompt",
+              injectedThisSession,
+              excludeIds: injectedIds,
+              env: { role: ctx.agent.name, isReadonly: ctx.agent.kind === "sub" },
+            }),
+            config.injectTimeoutMs,
+          );
+          if (message === undefined) return;
+          if (ctx.isIdle()) {
+            pi.logger.warn("hindsight.lifecycle.prompt_recall_idle_skipped");
+            return;
+          }
+          injectedThisSession += 1;
+          recordInjected(message);
+          pi.sendMessage(
+            typeof message === "string"
+              ? { content: message, display: config.persistDisplay }
+              : { ...message, display: config.persistDisplay },
+            { deliverAs: "aside" },
+          );
+        } catch (asyncError) {
+          pi.logger.warn("hindsight.lifecycle.async_prompt_recall_failed", { error: describe(asyncError) });
+        }
+      })();
     } catch (error) {
       pi.logger.warn("hindsight.lifecycle.recall_failed", { error: describe(error) });
       return;
@@ -186,7 +201,9 @@ export function registerLifecycle(pi: ExtensionAPI): void {
         taskContext: samples.taskContext,
       });
       if (built.query.trim().length === 0) return;
+      if (!built.isError && config.recallMinIntervalMs > 0 && Date.now() - lastRecallAt < config.recallMinIntervalMs) return;
       if (!built.isError && debounce?.unchanged(built.query) === true) return;
+      lastRecallAt = Date.now();
 
       const message = await withinBudget(
         performAdaptiveRecall(runtime, built.query, createJudgePort(ctx), {
@@ -208,7 +225,6 @@ export function registerLifecycle(pi: ExtensionAPI): void {
         pi.logger.warn("hindsight.lifecycle.turn_recall_idle_skipped");
         return;
       }
-      lastRecallAt = Date.now();
       injectedThisSession += 1;
       recordInjected(message);
       // 注入走 `pi.sendMessage`：会话级的动作挂在 `pi` 上（每个会话一份工厂实例），`ctx` 只有读接口。
@@ -263,6 +279,12 @@ function triggerSwitches(config: HindsightConfig): { readonly prompt: boolean; r
     prompt: listed.has("prompt"),
     turnEnd: listed.has("turn-end") || listed.has("interval"),
   };
+}
+
+function isTrivialPrompt(prompt: string): boolean {
+  const cleaned = prompt.trim();
+  if (cleaned.length <= 2) return true;
+  return /^(?:ok|okay|continue|go|yes|no|好的|收到|继续|确认|撤回|重试|了解|明白)[.!?。！？]*$/i.test(cleaned);
 }
 
 /** 检查助理消息是否包含未决的工具调用块。 */

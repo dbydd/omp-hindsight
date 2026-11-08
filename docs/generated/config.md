@@ -47,16 +47,18 @@
 | `recallTimeoutMs` | global | number | 可选 | 10000 | 自动召回单次检索超时毫秒；0 为无限等 | — |
 | `recallMode` | global | string | 可选 | every-turn | every-turn \\| every-n-turns \\| explicit-only | — |
 | `recallEveryNTurns` | global | number | 可选 | 5 | recallMode=every-n-turns 时生效 | — |
-| `recallMinIntervalMs` | global | number | 可选 | 0 | 两次 recall 的最小间隔毫秒 | — |
-| `injectTimeoutMs` | global | number | 可选 | 7000 | context 注入路径的总超时毫秒，超时本轮放弃注入；0 为无限等 | — |
-| `autoRecallTypes` | global | string[] | 可选 | `observation` | — | — |
+| `recallMinIntervalMs` | global | number | 可选 | 10000 | 两次 recall 的最小间隔毫秒 | — |
+| `injectTimeoutMs` | global | number | 可选 | 15000 | 异步 recall 路径的总超时毫秒，超时放弃本轮注入；0 为无限等 | — |
+| `autoRecallTypes` | global | string[] | 可选 | `world`<br>`experience`<br>`observation` | 自动召回的事实类型清单：world \\| experience \\| observation | — |
 | `recallPreferObservations` | global | boolean | 可选 | true | — | — |
 | `recallQueryPreamble` | global | string | 可选 | omp coding task memory lookup. | — | — |
 | `recallAntiPatternGuard` | global | boolean | 可选 | true | true 时启用反向踩坑熔断通道 | — |
+| `recallRerankJudge` | global | boolean | 可选 | true | 候选重排时使用 judge 打分；关掉则直接按各库检索得分取前 K 条 | — |
 | `recallInjectJudge` | global | boolean | 可选 | true | 注入前先判一次 inject_decision；关掉即任何非空召回都注入 | — |
+| `recallProgrammaticMinSharedTerms` | global | number | 可选 | 0 | 无 judge 注入审查时，候选必须与查询共享的实词锚点个数；0 为不过滤 | — |
 | `recallInjectMinConfidence` | global | number | 可选 | 0.55 | judge 认为该注入的置信度下限；低于它不是改判跳过，而是回落按重排分数决定 | — |
 | `recallInjectPosition` | global | string | 可选 | append | append \\| prepend；注入消息在待发送序列里的位置 | — |
-| `persistDisplay` | global | boolean | 可选 | false | prompt 触发的召回是否作为持久消息留在会话里；false 则只进模型上下文 | — |
+| `persistDisplay` | global | boolean | 可选 | true | prompt 触发的召回是否作为持久消息留在会话里；false 则只进模型上下文 | — |
 | `judgeAmbiguousConfidence` | global | number | 可选 | 0.35 | 判定答案低于此置信度视为歧义，按 FAILURE_MODES 降级而不是硬猜 | — |
 | `retryQueueMaxAttempts` | global | number | 可选 | 5 | 离线重试上限，超限移入 failed | — |
 | `decomposerRole` | global | string | 可选 | smol | 用于入口长意图解构与切分的 omp 模型角色 | — |

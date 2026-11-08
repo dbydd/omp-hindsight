@@ -132,8 +132,12 @@ export interface HindsightConfig {
   readonly recallPreferObservations: boolean;
   readonly recallQueryPreamble: string;
   readonly recallAntiPatternGuard: boolean;
+  /** 候选重排时使用 judge 打分；关掉则直接按各库检索得分取前 K 条。 */
+  readonly recallRerankJudge: boolean;
   /** 注入前先判一次 `inject_decision`；关掉即任何非空召回都注入。 */
   readonly recallInjectJudge: boolean;
+  /** 无 judge 注入审查时，候选必须与查询共享的实词锚点个数；0 为不过滤。 */
+  readonly recallProgrammaticMinSharedTerms: number;
   /** judge 认为该注入的置信度下限；低于它不是改判跳过，而是回落按重排分数决定。 */
   readonly recallInjectMinConfidence: number;
   readonly recallInjectPosition: string;
