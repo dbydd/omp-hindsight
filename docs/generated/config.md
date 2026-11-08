@@ -30,7 +30,7 @@
 | `toolFilter` | global | json | 可选 | — | — | — |
 | `strip` | global | json | 可选 | — | — | — |
 | `recallBudget` | global | string | 可选 | mid | low \\| mid \\| high | — |
-| `recallTriggers` | global | string[] | 可选 | `prompt`<br>`turn-end` | prompt \\| turn-end \\| interval；自动召回的触发点集合，空数组等价 explicit-only | — |
+| `recallTriggers` | global | string[] | 可选 | `context` | context \\| prompt \\| turn-end；自动召回的触发点集合，空数组等价 explicit-only | — |
 | `recallInSubagents` | global | boolean | 可选 | true | 子代理是否可自动召回：召回是只读的，写操作仍由 INV-6 拦截 | — |
 | `recallContextTurns` | global | number | 可选 | 4 | 取样最近几轮对话作为任务上下文；每轮每种已配置角色各取最新一条 | — |
 | `recallContextRoles` | global | string[] | 可选 | `user`<br>`assistant`<br>`tool` | 任务上下文取样哪些角色：user \\| assistant \\| tool \\| toolResult | — |

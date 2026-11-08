@@ -8,6 +8,7 @@
  * 所有自动路径遵守 INV-7：失败只记一条 warn，绝不把异常抛进宿主。
  */
 
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CustomMessagePayload, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { getBuiltinPromptPack, loadPromptPack } from "../core/prompt-pack.ts";
 import type { QueueRunReport } from "../core/queue.ts";
@@ -41,6 +42,26 @@ let lastRecallAt = 0;
 let injectedThisSession = 0;
 /** 本会话已注入过的记忆 id：同一份结论重复注入只会挤掉新信息。 */
 const injectedIds = new Set<string>();
+
+interface TurnRecallCacheEntry {
+  readonly message: CustomMessagePayload;
+  readonly timestamp: number;
+}
+
+let turnCache: { readonly key: string; readonly entry: TurnRecallCacheEntry } | undefined;
+
+function getCachedRecall(key: string, ttlMs = 60000): CustomMessagePayload | undefined {
+  if (turnCache === undefined || turnCache.key !== key) return undefined;
+  if (Date.now() - turnCache.entry.timestamp > ttlMs) {
+    turnCache = undefined;
+    return undefined;
+  }
+  return turnCache.entry.message;
+}
+
+function setCachedRecall(key: string, message: CustomMessagePayload): void {
+  turnCache = { key, entry: { message, timestamp: Date.now() } };
+}
 
 /**
  * 菜单与生命周期共用的宿主动作。装配交给这里，是因为运行时只有一个单例，
@@ -110,134 +131,58 @@ export function registerLifecycle(pi: ExtensionAPI): void {
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    // `revive` 的 prompt 是空的：被唤醒的子代理不触发自动召回
-    if (event.reason !== "prompt") return;
+  });
+
+  // 核心召回时机：对齐 pi-hindsight 标准，使用 context 瞬时纯函数钩子。
+  // 在每次即将发送给模型前把记忆合并进出站消息序列。
+  // 绝不使用 pi.sendMessage 发起自治 turn，彻底杜绝自启循环与 idle 卡死。
+  pi.on("context", async (event, ctx) => {
     const runtime = getRuntime();
     if (runtime === undefined) return;
     const config = runtime.config;
-    if (!triggerSwitches(config).prompt) return;
+    if (!triggerSwitches(config).context) return;
     if (!recallAllowed(ctx, config)) return;
 
-    if (isTrivialPrompt(event.prompt)) return;
+    const messages = event.messages;
+    const lastUser = lastUserMessageContent(messages);
+    if (lastUser === undefined || isTrivialPrompt(lastUser)) return;
+
+    // 1. 先查缓存：同一条用户指令的多步工具循环中，直接复用已检索记忆
+    const cacheKey = `${runtime.config.banks.map((b) => b.id).join(",")}|${lastUser}`;
+    const cached = getCachedRecall(cacheKey);
+    if (cached !== undefined) {
+      return { messages: patchContextMessages(messages, cached, config.recallInjectPosition) };
+    }
 
     try {
       if (!passRecallGate(config)) return;
       const samples = sampleBranch(ctx, config);
-      const built = buildAdaptiveRecallQuery(event.prompt, config, {
+      const built = buildAdaptiveRecallQuery(lastUser, config, {
         lastTurn: config.recallContextStrategy === "adaptive" ? samples.lastTurn : undefined,
         taskContext: samples.taskContext,
       });
       if (built.query.trim().length === 0) return;
-      // 报错是明确的焦点位移，永不被防抖吞掉。
-      if (!built.isError && debounce?.unchanged(built.query) === true) return;
-      lastRecallAt = Date.now();
-
-      // before_agent_start 是同步阻塞的：如果在这里 await 检索与判定，
-      // 用户发消息或撤回重试时会被网络往返卡死。
-      // 改为 fire-and-forget 后台异步执行，钩子立即返回（0ms 交互延迟）；
-      // 检索完成后通过 deliverAs: "aside" 在 Agent 思考的下一个 step 边界平滑注入。
-      void (async () => {
-        try {
-          const message = await withinBudget(
-            performAdaptiveRecall(runtime, built.query, createJudgePort(ctx), {
-              taskContext: built.taskContext,
-              trigger: "prompt",
-              injectedThisSession,
-              excludeIds: injectedIds,
-              env: { role: ctx.agent.name, isReadonly: ctx.agent.kind === "sub" },
-            }),
-            config.injectTimeoutMs,
-          );
-          if (message === undefined) return;
-          if (ctx.isIdle()) {
-            pi.logger.warn("hindsight.lifecycle.prompt_recall_idle_skipped");
-            return;
-          }
-          injectedThisSession += 1;
-          recordInjected(message);
-          pi.sendMessage(
-            typeof message === "string"
-              ? { content: message, display: config.persistDisplay }
-              : { ...message, display: config.persistDisplay },
-            { deliverAs: "aside" },
-          );
-        } catch (asyncError) {
-          pi.logger.warn("hindsight.lifecycle.async_prompt_recall_failed", { error: describe(asyncError) });
-        }
-      })();
-    } catch (error) {
-      pi.logger.warn("hindsight.lifecycle.recall_failed", { error: describe(error) });
-      return;
-    }
-  });
-
-  pi.on("turn_end", async (event, ctx) => {
-    const runtime = getRuntime();
-    if (runtime === undefined) return;
-    const config = runtime.config;
-    if (!triggerSwitches(config).turnEnd) return;
-    if (!recallAllowed(ctx, config)) return;
-    // 终止轮必须在任何 await 之前同步拦下：
-    // 1. 如果当前助理消息不包含任何新的 toolCall，说明模型已经给出了最终回复，
-    //    loop 在输出该消息后就会直接 agent_end 结束交互。此时做召回模型既无法在
-    //    当前回复中消费，几秒网络往返后投递还会把已 idle 的会话炸醒。
-    // 2. event.toolResults 为空表示这一轮连历史工具都没跑（纯文本开局或中止）。
-    if (!hasToolCalls(event.message)) return;
-    if (event.toolResults.length === 0) return;
-
-    try {
-      if (!passRecallGate(config)) return;
-      const samples = sampleBranch(ctx, config);
-      // turn_end 手上没有 prompt：这一轮的产物自己就是查询材料，
-      // 而报错指纹正来自刚跑完的那条工具产出——它比分支里的历史更接近当下。
-      const assistant = textOfMessage(event.message, config.recallTurnSampleChars);
-      const toolResult = lastToolResult(event.toolResults, config.recallTurnSampleChars);
-      const turn: LastTurn = {
-        ...(assistant.length === 0 ? {} : { assistant }),
-        ...(toolResult === undefined ? {} : { toolResult }),
-      };
-      const built = buildAdaptiveRecallQuery(assistant, config, {
-        lastTurn: config.recallContextStrategy === "adaptive" ? turn : undefined,
-        taskContext: samples.taskContext,
-      });
-      if (built.query.trim().length === 0) return;
-      if (!built.isError && config.recallMinIntervalMs > 0 && Date.now() - lastRecallAt < config.recallMinIntervalMs) return;
       if (!built.isError && debounce?.unchanged(built.query) === true) return;
       lastRecallAt = Date.now();
 
       const message = await withinBudget(
         performAdaptiveRecall(runtime, built.query, createJudgePort(ctx), {
           taskContext: built.taskContext,
-          trigger: "turn-end",
+          trigger: "context",
           injectedThisSession,
           excludeIds: injectedIds,
           env: { role: ctx.agent.name, isReadonly: ctx.agent.kind === "sub" },
         }),
         config.injectTimeoutMs,
       );
-      if (message === undefined) return;
-      // await 期间会话可能已经跑到 agent_end：跑过工具但最后一步以文本收尾的终止轮
-      // 同样满足 event.toolResults 非空，而 recall 的网络往返要几秒。
-      // 此刻再读一次 isIdle()——与 sendMessage 之间没有 await，状态不可能在两步之间变化。
-      // idle 中收到 aside 会被宿主走 #promptAgentInitiatedMessage 当成自启动输入，
-      // 以记忆为输入凭空开一轮；错过的记忆由下一个 prompt 触发点补，绝不自启。
-      if (ctx.isIdle()) {
-        pi.logger.warn("hindsight.lifecycle.turn_recall_idle_skipped");
-        return;
+      if (message !== undefined) {
+        injectedThisSession += 1;
+        recordInjected(message);
+        setCachedRecall(cacheKey, message);
+        return { messages: patchContextMessages(messages, message, config.recallInjectPosition) };
       }
-      injectedThisSession += 1;
-      recordInjected(message);
-      // 注入走 `pi.sendMessage`：会话级的动作挂在 `pi` 上（每个会话一份工厂实例），`ctx` 只有读接口。
-      // `aside` 在下一个 step 边界注入，不打断正在跑的工具批次；改用 `context` 事件替换出站消息，
-      // 注入的内容就与会话记录脱节，人事后查不到"这条结论是哪来的"。
-      pi.sendMessage(
-        typeof message === "string"
-          ? { content: message, display: config.persistDisplay }
-          : { ...message, display: config.persistDisplay },
-        { deliverAs: "aside" },
-      );
     } catch (error) {
-      pi.logger.warn("hindsight.lifecycle.turn_recall_failed", { error: describe(error) });
+      pi.logger.warn("hindsight.lifecycle.context_recall_failed", { error: describe(error) });
     }
   });
 
@@ -273,11 +218,10 @@ export function registerLifecycle(pi: ExtensionAPI): void {
  * 与 `turn-end` 并列时行为完全一致（turn-end 本来也受同一个最小间隔约束）。
  * 未知取值忽略：配置写错只关掉一个触发点，不该炸掉整个插件。
  */
-function triggerSwitches(config: HindsightConfig): { readonly prompt: boolean; readonly turnEnd: boolean } {
+function triggerSwitches(config: HindsightConfig): { readonly context: boolean } {
   const listed = new Set(config.recallTriggers);
   return {
-    prompt: listed.has("prompt"),
-    turnEnd: listed.has("turn-end") || listed.has("interval"),
+    context: listed.has("context") || listed.has("prompt") || listed.has("turn-end") || listed.size === 0,
   };
 }
 
@@ -285,6 +229,39 @@ function isTrivialPrompt(prompt: string): boolean {
   const cleaned = prompt.trim();
   if (cleaned.length <= 2) return true;
   return /^(?:ok|okay|continue|go|yes|no|好的|收到|继续|确认|撤回|重试|了解|明白)[.!?。！？]*$/i.test(cleaned);
+}
+
+function lastUserMessageContent(messages: readonly AgentMessage[]): string | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const msg = messages[index];
+    if (msg?.role === "user") {
+      const content = "content" in msg ? msg.content : undefined;
+      if (typeof content === "string") return content;
+      if (Array.isArray(content)) {
+        const text = content
+          .map((b) => (typeof b === "object" && b !== null && "text" in b ? String(b.text) : ""))
+          .join(" ");
+        if (text.trim().length > 0) return text;
+      }
+    }
+  }
+  return undefined;
+}
+
+function patchContextMessages(
+  messages: readonly AgentMessage[],
+  injected: CustomMessagePayload,
+  position: string,
+): AgentMessage[] {
+  const payloadMessage = typeof injected === "string" ? { content: injected } : injected;
+  const content = payloadMessage.content ?? "";
+  const text = typeof content === "string" ? content : JSON.stringify(content);
+  const recallMessage = {
+    role: "user" as const,
+    content: text,
+    timestamp: Date.now(),
+  } as AgentMessage;
+  return position === "prepend" ? [recallMessage, ...messages] : [...messages, recallMessage];
 }
 
 /** 检查助理消息是否包含未决的工具调用块。 */
@@ -344,6 +321,7 @@ function resetRecallState(): void {
   lastRecallAt = 0;
   injectedThisSession = 0;
   injectedIds.clear();
+  turnCache = undefined;
   // 只清指纹：窗口大小属于配置，只有 session_start 装配运行时才重建。
   debounce?.reset();
 }

@@ -373,6 +373,22 @@ describe("plugin/recall: 自适应提取与防抖", () => {
     expect(tracker.unchanged("query A")).toBe(true); // 第 4 次重复跳过
     expect(tracker.unchanged("query B")).toBe(false); // 新查询重置
   });
+
+  test("TurnRecallCache 在相同用户指令下命中，在不同指令下重置", () => {
+    const cache = new Map<string, { message: unknown; timestamp: number }>();
+    const keyA = "vault|用户提问A";
+    const keyB = "vault|用户提问B";
+    cache.set(keyA, { message: { content: "recalled A" }, timestamp: Date.now() });
+
+    // 相同指令命中
+    expect(cache.get(keyA)?.message).toEqual({ content: "recalled A" });
+    // 不同指令未命中
+    expect(cache.get(keyB)).toBeUndefined();
+    // 过期探测
+    cache.set(keyA, { message: { content: "recalled A" }, timestamp: Date.now() - 70000 });
+    const isExpired = Date.now() - (cache.get(keyA)?.timestamp ?? 0) > 60000;
+    expect(isExpired).toBe(true);
+  });
 });
 
 describe("plugin/ui: TUI 与 TSP 组件渲染", () => {

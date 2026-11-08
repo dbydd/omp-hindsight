@@ -286,7 +286,7 @@ const CONFIG_KEYS_LITERAL = {
   strip:                      { scope: "global", type: "json" },
   // recall 行为
   recallBudget:               { scope: "global", type: "string", default: "mid", constraint: "low | mid | high" },
-  recallTriggers:             { scope: "global", type: "string[]", default: ["prompt", "turn-end"], constraint: "prompt | turn-end | interval；自动召回的触发点集合，空数组等价 explicit-only" },
+  recallTriggers:             { scope: "global", type: "string[]", default: ["context"], constraint: "context | prompt | turn-end；自动召回的触发点集合，空数组等价 explicit-only" },
   recallInSubagents:          { scope: "global", type: "boolean", default: true, constraint: "子代理是否可自动召回：召回是只读的，写操作仍由 INV-6 拦截" },
   recallContextTurns:         { scope: "global", type: "number", default: 4, constraint: "取样最近几轮对话作为任务上下文；每轮每种已配置角色各取最新一条" },
   recallContextRoles:         { scope: "global", type: "string[]", default: ["user", "assistant", "tool"], constraint: "任务上下文取样哪些角色：user | assistant | tool | toolResult" },
