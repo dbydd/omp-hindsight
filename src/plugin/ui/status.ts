@@ -17,7 +17,7 @@ import {
   truncateToWidth,
   visibleWidth,
 } from "@oh-my-pi/pi-tui";
-import { actionButton } from "@oh-my-pi/pi-tui/native/overlay";
+import { actionButton } from "./overlay-helpers.ts";
 import { getRuntime, probeRuntime } from "../runtime.ts";
 import { openHindsightSheet, type SheetHost } from "./sheet.ts";
 

@@ -23,7 +23,7 @@ import {
   span,
   text as textNode,
 } from "@oh-my-pi/pi-tui";
-import { actionBar, actionButton, segmentedTabs } from "@oh-my-pi/pi-tui/native/overlay";
+import { actionBar, actionButton, segmentedTabs } from "./overlay-helpers.ts";
 import { CONFIG_KEYS } from "../../../ssot/spec.ts";
 import { buildPath } from "../../core/paths.ts";
 import type { QueuedRetry, QueueRunReport, QueueSnapshot } from "../../core/queue.ts";
