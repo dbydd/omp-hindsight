@@ -13,7 +13,7 @@ import { openHindsightSheet, type SheetHost, type SheetTab } from "./sheet.ts";
 export { HindsightSheet, openHindsightSheet } from "./sheet.ts";
 export type { SheetHost, SheetTab } from "./sheet.ts";
 export { HindsightStatus, attachStatus } from "./status.ts";
-export { RecallMessageCard, renderRecallMessage } from "./message.ts";
+export { buildRecallMessageNode, renderRecallMessage } from "./message.ts";
 
 /** 注入消息走自定义消息通道（role "custom"），与用户 prompt 物理分离。 */
 export function registerMessageRenderer(pi: ExtensionAPI): void {

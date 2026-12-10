@@ -130,6 +130,20 @@ export function registerLifecycle(pi: ExtensionAPI): void {
     }
   });
 
+  // omp 19.4.10 起扩展挂件按会话作用域管理，`/new`、`/resume` 等切换后需重新挂上状态条。
+  pi.on("session_switch", async (_event, ctx) => {
+    if (ctx.agent.kind !== "main") return;
+    detachStatus?.();
+    detachStatus = undefined;
+    resetRecallState();
+    if (!ctx.hasUI || getRuntime() === undefined) return;
+    try {
+      detachStatus = attachStatus(ctx, lifecycleHost);
+    } catch (error) {
+      pi.logger.warn("hindsight.lifecycle.widget_failed", { error: describe(error) });
+    }
+  });
+
   pi.on("before_agent_start", async (event, ctx) => {
   });
 

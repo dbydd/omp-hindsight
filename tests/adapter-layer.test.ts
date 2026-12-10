@@ -3,9 +3,9 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
 import { parseInternalUrl, type ResolveContext } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import type { Theme, NativeUiEvent } from "@oh-my-pi/pi-tui";
+import { isUiNode } from "@oh-my-pi/pi-tui";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -391,36 +391,33 @@ describe("plugin/recall: 自适应提取与防抖", () => {
   });
 });
 
-describe("plugin/ui: TUI 与 TSP 组件渲染", () => {
+describe("plugin/ui: reactive pi-tui 组件渲染", () => {
   const dummyTheme = {
     bold: (s: string) => `**${s}**`,
     fg: (_color: string, s: string) => s,
     bg: (_color: string, s: string) => s,
-  } as unknown as Theme;
+  } as unknown as ExtensionTheme;
 
-  test("HindsightStatus aboveEditor 状态条生成 NativeNode 与 ANSI 行", () => {
+  test("HindsightStatus aboveEditor 状态条生成响应式 row UiNode", () => {
     const status = new HindsightStatus(
-      dummyTheme,
-      () => {},
       { agent: { kind: "main" } } as unknown as ExtensionContext,
       { startRuntime: async () => undefined, drainRetryQueue: async () => null },
     );
-    const desc = status.describe();
-    expect(desc.k).toBe("row");
-    expect(desc.p?.role).toBe("omp.widget.hindsight");
-
-    const lines = status.render(80);
-    expect(lines.length).toBe(1);
-    expect(lines[0]).toContain("Hindsight");
+    expect(status.node.kind).toBe("row");
+    expect(status.node.props().role).toBe("omp.widget.hindsight");
+    const metrics = status.node.children()[0];
+    expect(metrics?.kind).toBe("row");
+    expect(metrics?.children().length).toBe(3);
 
     status.dispose();
   });
 
-  test("HindsightSheet 模态面板具备 TSP Overlay 属性并能正常切换 Tab", () => {
+  test("HindsightSheet 模态面板具备 overlay 节点并能响应 Tab 切换与按键关闭", () => {
+    let closed = false;
     const sheet = new HindsightSheet(
-      dummyTheme,
-      () => {},
-      () => {},
+      () => {
+        closed = true;
+      },
       { agent: { kind: "main" }, cwd: tempDir } as unknown as ExtensionContext,
       {
         startRuntime: async () => undefined,
@@ -429,17 +426,24 @@ describe("plugin/ui: TUI 与 TSP 组件渲染", () => {
       "config",
     );
 
-    expect(sheet.nativeOverlay.role).toBe("hindsight.sheet");
-    expect(sheet.nativeOverlay.size).toBe("md");
+    expect(sheet.node.kind).toBe("overlay");
+    expect(sheet.node.props().role).toBe("hindsight.sheet");
+    expect(sheet.node.props().size).toBe("md");
 
-    const node = sheet.describe();
-    expect(node.k).toBe("col");
-    expect(node.p?.role).toBe("hindsight.sheet.body");
+    const body = sheet.node.children()[0];
+    expect(body?.kind).toBe("col");
+    expect(body?.props().role).toBe("hindsight.sheet.body");
+    expect(body?.children()[1]?.props().role).toBe("hindsight.sheet.config");
 
-    // 模拟点击队列 Tab
-    sheet.handleNativeEvent({ type: "action", act: "hindsight.sheet.tab.queue" } as unknown as NativeUiEvent);
-    const queueNode = sheet.describe();
-    expect(queueNode.k).toBe("col");
+    // 模拟切换到队列 Tab
+    sheet.handleAction("hindsight.sheet.tab.queue");
+    expect(sheet.activeTab).toBe("queue");
+    expect(body?.children()[1]?.props().role).toBe("hindsight.sheet.queue");
+
+    // 模拟 Esc 关闭
+    expect(sheet.handleKey({ id: "escape", kind: "press", raw: "\x1b" })).toBe(true);
+    expect(closed).toBe(true);
+    sheet.dispose();
   });
 
   test("renderRecallMessage 成功渲染 hindsight.recall 自定义卡片", () => {
@@ -472,10 +476,16 @@ describe("plugin/ui: TUI 与 TSP 组件渲染", () => {
       },
     };
 
-    const component = renderRecallMessage(customMessage as unknown as Parameters<typeof renderRecallMessage>[0], {} as unknown as Parameters<typeof renderRecallMessage>[1], dummyTheme);
-    expect(component).toBeDefined();
-    const native = component?.describe?.({} as unknown as Parameters<NonNullable<typeof component.describe>>[0]);
-    expect(native?.k).toBe("card");
-    expect(native?.p?.role).toBe("hindsight.recall");
+    const rendered = renderRecallMessage(
+      customMessage as unknown as Parameters<typeof renderRecallMessage>[0],
+      { expanded: false },
+      dummyTheme,
+    );
+    expect(isUiNode(rendered)).toBe(true);
+    if (isUiNode(rendered)) {
+      expect(rendered.kind).toBe("card");
+      expect(rendered.props().role).toBe("hindsight.recall");
+      expect(rendered.children().length).toBe(3);
+    }
   });
 });

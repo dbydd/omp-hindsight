@@ -1,29 +1,23 @@
 /**
- * 配置与队列 Sheet：`ctx.ui.custom` 的 overlay，Tern 侧由 `nativeOverlay` 画成居中玻璃板。
+ * 配置与队列 Sheet：`ctx.ui.custom` 的 overlay，Tern 侧以 `overlay` 节点画成居中玻璃板，
+ * 普通终端由 pi-tui 终端后端直接绘制同一份节点树。
  *
  * 交互是鼠标优先：Tab 是 `tabs` 节点，字段点击即激活并可原地编辑，动作全是按钮。
- * 键盘只是等价回退（Esc 关闭、Tab 换字段、⌃↩ 保存），没有需要背的快捷键。
+ * 键盘提供等价回退（Esc 关闭、Tab 换字段、⌃↩ 保存）。
  */
 
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import {
-  type Component,
-  Editor,
-  FormField,
-  type FormFieldTheme,
-  type NativeChild,
-  type NativeNode,
-  type NativeUiEvent,
-  Text,
-  type Theme,
-  getEditorTheme,
-  matchesKey,
-  node,
-  row,
-  span,
-  text as textNode,
+  getOwner,
+  type JSXNode,
+  type KeyEvent,
+  nativeRendering,
+  onCleanup,
+  type PasteEvent,
+  signal,
+  type TextEdit,
+  type UiNode,
 } from "@oh-my-pi/pi-tui";
-import { actionBar, actionButton, segmentedTabs } from "./overlay-helpers.ts";
 import { CONFIG_KEYS } from "../../../ssot/spec.ts";
 import { buildPath } from "../../core/paths.ts";
 import type { QueuedRetry, QueueRunReport, QueueSnapshot } from "../../core/queue.ts";
@@ -34,6 +28,17 @@ import {
   saveProjectConfig,
   type HindsightPluginRuntime,
 } from "../runtime.ts";
+import {
+  actionBar,
+  actionButton,
+  applyLineEdit,
+  editLineKey,
+  el,
+  type LineValue,
+  segmentedTabs,
+  span,
+  textNode,
+} from "./overlay-helpers.ts";
 
 /** overlay 的角色名：Tern 按它挑玻璃板的样式。 */
 const SHEET_ROLE = "hindsight.sheet";
@@ -56,6 +61,7 @@ type FieldName = (typeof FIELDS)[number];
 
 /** 有输入框的字段；`recallBudget` 用三个按钮选，不是文本。 */
 const TEXT_FIELDS = ["baseUrl", "apiKeyEnvVar", "decomposerRole", "recallDebounceTurns"] as const;
+type TextFieldName = (typeof TEXT_FIELDS)[number];
 
 const BUDGETS = ["low", "mid", "high"] as const;
 const BUDGET_LABELS: Readonly<Record<(typeof BUDGETS)[number], string>> = {
@@ -89,17 +95,24 @@ const FIELD_SPECS: Readonly<Record<FieldName, { readonly label: string; readonly
 
 const defaultOf = (name: FieldName): string => String(CONFIG_KEYS[name]?.default ?? "");
 
-function initialValues(config: HindsightConfig | undefined): Record<FieldName, string> {
+function toLine(text: string): LineValue {
+  return { text, cursor: text.length };
+}
+
+function initialTextFields(config: HindsightConfig | undefined): Record<TextFieldName, LineValue> {
   return {
-    baseUrl: config?.baseUrl ?? defaultOf("baseUrl"),
-    apiKeyEnvVar: config?.apiKeyEnvVar ?? defaultOf("apiKeyEnvVar"),
-    decomposerRole: config?.decomposerRole ?? defaultOf("decomposerRole"),
-    recallDebounceTurns: String(config?.recallDebounceTurns ?? defaultOf("recallDebounceTurns")),
-    recallBudget: config?.recallBudget ?? defaultOf("recallBudget"),
+    baseUrl: toLine(config?.baseUrl ?? defaultOf("baseUrl")),
+    apiKeyEnvVar: toLine(config?.apiKeyEnvVar ?? defaultOf("apiKeyEnvVar")),
+    decomposerRole: toLine(config?.decomposerRole ?? defaultOf("decomposerRole")),
+    recallDebounceTurns: toLine(String(config?.recallDebounceTurns ?? defaultOf("recallDebounceTurns"))),
   };
 }
 
-/** 同一时刻只开一块板：挂件的两个按钮与小工具的命令都走这里。 */
+function isTextField(name: string): name is TextFieldName {
+  return (TEXT_FIELDS as readonly string[]).includes(name);
+}
+
+/** 同一时刻只开一块板：挂件的两个按钮与命令都走这里。 */
 let sheetOpen = false;
 
 export async function openHindsightSheet(
@@ -111,9 +124,12 @@ export async function openHindsightSheet(
   sheetOpen = true;
   try {
     await ctx.ui.custom<void>(
-      (tui, theme, _keybindings, done) =>
-        new HindsightSheet(theme, () => tui.requestRender(), () => done(), ctx, host, tab),
-      { overlay: true, overlayOptions: { anchor: "center", width: "80%", minWidth: 56, maxHeight: "85%" } },
+      (_ui, _theme, _keybindings, done) => {
+        const sheet = new HindsightSheet(() => done(), ctx, host, tab);
+        if (getOwner()) onCleanup(() => sheet.dispose());
+        return sheet.node;
+      },
+      { overlay: true },
     );
   } catch (error) {
     ctx.ui.notify(`Failed to open the Hindsight console: ${describeError(error)}`, "error");
@@ -122,40 +138,40 @@ export async function openHindsightSheet(
   }
 }
 
-export class HindsightSheet implements Component {
-  focused = true;
-  readonly nativeOverlay = {
-    role: SHEET_ROLE,
-    size: "md" as const,
-    anchor: "center" as const,
-    head: "Hindsight Console & Configuration",
-  };
+interface NoticeState {
+  readonly text: string;
+  readonly tone: "success" | "warning" | "error";
+}
 
-  #tab: SheetTab;
-  #active: FieldName = "baseUrl";
-  #values: Record<FieldName, string>;
-  readonly #editors = new Map<FieldName, Editor>();
-  readonly #formFields = new Map<FieldName, FormField>();
-  #queue: QueueSnapshot | null = null;
-  #saving = false;
-  #draining = false;
-  #notice: string | undefined;
-  #noticeTone: "success" | "warning" | "error" = "success";
-  #described: NativeNode | undefined;
-  #rows: readonly string[] | undefined;
+export class HindsightSheet {
+  readonly node: UiNode<"overlay">;
+
+  readonly #tab;
+  readonly #active = signal<TextFieldName>("baseUrl");
+  readonly #fields;
+  readonly #budget;
+  readonly #queue = signal<QueueSnapshot | null>(null);
+  readonly #saving = signal(false);
+  readonly #draining = signal(false);
+  readonly #notice = signal<NoticeState | undefined>(undefined);
   #disposed = false;
 
   constructor(
-    private readonly theme: Theme,
-    private readonly requestRender: () => void,
     private readonly done: () => void,
     private readonly ctx: ExtensionContext,
     private readonly host: SheetHost,
     tab: SheetTab,
   ) {
-    this.#tab = tab;
-    this.#values = initialValues(getRuntime()?.config);
+    const config = getRuntime()?.config;
+    this.#tab = signal<SheetTab>(tab);
+    this.#fields = signal<Record<TextFieldName, LineValue>>(initialTextFields(config));
+    this.#budget = signal<string>(config?.recallBudget ?? defaultOf("recallBudget"));
+    this.node = this.#buildNode();
     void this.#load();
+  }
+
+  get activeTab(): SheetTab {
+    return this.#tab.peek();
   }
 
   // ── 状态 ──────────────────────────────────────────────────
@@ -165,381 +181,438 @@ export class HindsightSheet implements Component {
     if (runtime === undefined) {
       try {
         const discovery = await loadConfig(this.ctx.cwd, this.ctx.agent.name);
-        if (discovery.status === "ok") this.#applyConfig(discovery.config);
+        if (!this.#disposed && discovery.status === "ok") this.#applyConfig(discovery.config);
       } catch {
         // 读不到磁盘配置就保留 CONFIG_KEYS 的默认值：表单仍然能填，保存会写出一份新的。
       }
     }
+    if (this.#disposed) return;
     await this.#loadQueue();
-    this.#changed();
   }
 
   #applyConfig(config: HindsightConfig): void {
-    this.#values = initialValues(config);
-    for (const [name, editor] of this.#editors) {
-      if (editor.getExpandedText() !== this.#values[name]) editor.setText(this.#values[name]);
-    }
+    this.#fields.set(initialTextFields(config));
+    this.#budget.set(config.recallBudget);
   }
 
   async #loadQueue(): Promise<void> {
     const runtime = getRuntime();
     if (runtime === undefined) {
-      this.#queue = null;
+      this.#queue.set(null);
       return;
     }
     try {
-      this.#queue = await runtime.queue.inspect();
+      const snapshot = await runtime.queue.inspect();
+      if (!this.#disposed) this.#queue.set(snapshot);
     } catch (error) {
-      this.#notice = `Failed to read the local retry queue: ${describeError(error)}`;
-      this.#noticeTone = "error";
+      if (!this.#disposed) {
+        this.#notice.set({ text: `Failed to read the local retry queue: ${describeError(error)}`, tone: "error" });
+      }
     }
   }
 
-  #changed(): void {
-    if (this.#disposed) return;
-    this.#described = undefined;
-    this.#rows = undefined;
-    this.requestRender();
-  }
-
   #fail(message: string): void {
-    this.#notice = message;
-    this.#noticeTone = "error";
-    this.#changed();
+    this.#notice.set({ text: message, tone: "error" });
   }
 
-  #editorFor(name: FieldName): Editor {
-    const existing = this.#editors.get(name);
-    if (existing !== undefined) return existing;
-    const editor = new Editor(getEditorTheme());
-    editor.disableSubmit = true;
-    editor.setText(this.#values[name]);
-    editor.setMaxHeight(2);
-    editor.onChange = () => {
-      this.#values[name] = editor.getExpandedText();
-      this.#changed();
-    };
-    this.#editors.set(name, editor);
-    return editor;
+  #setFieldLine(name: TextFieldName, next: LineValue): void {
+    const current = this.#fields.peek();
+    if (current[name].text === next.text && current[name].cursor === next.cursor) return;
+    this.#fields.set({ ...current, [name]: next });
   }
 
-  #fieldFor(name: FieldName): FormField {
-    const existing = this.#formFields.get(name);
-    if (existing !== undefined) return existing;
-    const field = new FormField(this.#editorFor(name), {
-      label: FIELD_SPECS[name].label,
-      hint: FIELD_SPECS[name].hint,
-      theme: this.#formTheme,
-    });
-    this.#formFields.set(name, field);
-    return field;
-  }
-
-  get #formTheme(): FormFieldTheme {
-    return {
-      label: (text) => this.theme.bold(text),
-      description: (text) => this.theme.fg("muted", text),
-      error: (text) => this.theme.fg("error", text),
-      hint: (text) => this.theme.fg("muted", text),
-    };
+  #applyEdit(name: TextFieldName, edit: TextEdit): void {
+    if (this.#disposed) return;
+    const next = applyLineEdit(this.#fields.peek()[name], edit);
+    if (next !== undefined) this.#setFieldLine(name, next);
   }
 
   // ── 动作 ──────────────────────────────────────────────────
 
   async #save(): Promise<void> {
-    if (this.#saving) return;
-    for (const [name, editor] of this.#editors) this.#values[name] = editor.getExpandedText().trim();
-    const baseUrl = this.#values.baseUrl.trim();
+    if (this.#saving.peek()) return;
+    const fields = this.#fields.peek();
+    const baseUrl = fields.baseUrl.text.trim();
     if (baseUrl.length === 0) return this.#fail("Service URL must not be empty: use http://host:port.");
-    const apiKeyEnvVar = this.#values.apiKeyEnvVar.trim();
+    const apiKeyEnvVar = fields.apiKeyEnvVar.text.trim();
     if (apiKeyEnvVar.length === 0) {
       return this.#fail("API key environment variable must not be empty (name one even when the server checks no key).");
     }
-    const turns = Number(this.#values.recallDebounceTurns);
+    const turns = Number(fields.recallDebounceTurns.text.trim());
     if (!Number.isInteger(turns) || turns < 0) return this.#fail("Debounce turns must be a non-negative integer.");
-    if (!(BUDGETS as readonly string[]).includes(this.#values.recallBudget)) {
+    const recallBudget = this.#budget.peek();
+    if (!(BUDGETS as readonly string[]).includes(recallBudget)) {
       return this.#fail("Recall budget must be low, mid or high.");
     }
-    const decomposerRole = this.#values.decomposerRole.trim() || defaultOf("decomposerRole");
+    const decomposerRole = fields.decomposerRole.text.trim() || defaultOf("decomposerRole");
 
-    this.#saving = true;
-    this.#notice = undefined;
-    this.#changed();
+    this.#saving.set(true);
+    this.#notice.set(undefined);
     try {
       await saveProjectConfig(this.ctx.cwd, {
         baseUrl,
         apiKeyEnvVar,
         decomposerRole,
         recallDebounceTurns: turns,
-        recallBudget: this.#values.recallBudget,
+        recallBudget,
       });
       const runtime = await this.host.startRuntime(this.ctx);
-      this.#notice =
-        runtime === undefined
-          ? "Configuration saved, but runtime not loaded: verify config validity and enabled flag."
-          : "Configuration saved; runtime rebuilt.";
-      this.#noticeTone = runtime === undefined ? "warning" : "success";
+      if (this.#disposed) return;
+      this.#notice.set({
+        text:
+          runtime === undefined
+            ? "Configuration saved, but runtime not loaded: verify config validity and enabled flag."
+            : "Configuration saved; runtime rebuilt.",
+        tone: runtime === undefined ? "warning" : "success",
+      });
       await this.#loadQueue();
     } catch (error) {
-      this.#fail(`Save failed: ${describeError(error)}`);
+      if (!this.#disposed) this.#fail(`Save failed: ${describeError(error)}`);
     } finally {
-      this.#saving = false;
-      this.#changed();
+      if (!this.#disposed) this.#saving.set(false);
     }
   }
 
   async #drain(): Promise<void> {
-    if (this.#draining) return;
-    this.#draining = true;
-    this.#notice = undefined;
-    this.#changed();
+    if (this.#draining.peek()) return;
+    this.#draining.set(true);
+    this.#notice.set(undefined);
     try {
       const report = await this.host.drainRetryQueue();
-      this.#notice =
-        report === null
-          ? "Runtime not loaded, so the queue was not resent: save the connection configuration first."
-          : `Resent ${report.sent.length}, still queued ${report.queued.length}, failed ${report.failed.length}, corrupt ${report.corrupt.length}.`;
-      this.#noticeTone = report === null || report.failed.length > 0 ? "warning" : "success";
+      if (this.#disposed) return;
+      this.#notice.set({
+        text:
+          report === null
+            ? "Runtime not loaded, so the queue was not resent: save the connection configuration first."
+            : `Resent ${report.sent.length}, still queued ${report.queued.length}, failed ${report.failed.length}, corrupt ${report.corrupt.length}.`,
+        tone: report === null || report.failed.length > 0 ? "warning" : "success",
+      });
       await this.#loadQueue();
     } catch (error) {
-      this.#fail(`Resend failed: ${describeError(error)}`);
+      if (!this.#disposed) this.#fail(`Resend failed: ${describeError(error)}`);
     } finally {
-      this.#draining = false;
-      this.#changed();
+      if (!this.#disposed) this.#draining.set(false);
     }
   }
 
   #close(): void {
+    if (this.#disposed) return;
     this.done();
   }
 
-  #activate(name: FieldName): void {
-    this.#active = name;
-    this.#changed();
+  selectTab(tab: SheetTab): void {
+    if (this.#disposed) return;
+    this.#tab.set(tab);
   }
 
-  // ── 事件 ──────────────────────────────────────────────────
-
-  handleNativeEvent(event: NativeUiEvent): void {
+  handleAction(act: string): void {
     if (this.#disposed) return;
-    if (event.type === "select" || event.type === "activate") {
-      if (event.key === "tabs") {
-        this.#tab = event.item === "queue" ? "queue" : "config";
-        this.#changed();
-      }
-      return;
-    }
-    if (event.type !== "action") return;
-
-    if (event.act === "hindsight.sheet.save") {
+    if (act === "hindsight.sheet.save") {
       void this.#save();
       return;
     }
-    if (event.act === "hindsight.sheet.cancel" || event.act === "close") {
+    if (act === "hindsight.sheet.cancel" || act === "close") {
       this.#close();
       return;
     }
-    if (event.act === "hindsight.sheet.drain") {
+    if (act === "hindsight.sheet.drain") {
       void this.#drain();
       return;
     }
-    if (event.act.startsWith("hindsight.sheet.budget.")) {
-      const value = event.act.slice("hindsight.sheet.budget.".length);
+    if (act === "hindsight.sheet.tab.queue" || act === "hindsight.sheet.tab.config") {
+      this.selectTab(act.endsWith(".queue") ? "queue" : "config");
+      return;
+    }
+    if (act.startsWith("hindsight.sheet.budget.")) {
+      const value = act.slice("hindsight.sheet.budget.".length);
       if ((BUDGETS as readonly string[]).includes(value)) {
-        this.#values.recallBudget = value;
-        this.#changed();
+        this.#budget.set(value);
       }
       return;
     }
-    if (event.act.startsWith("hindsight.sheet.field.")) {
-      const name = event.act.slice("hindsight.sheet.field.".length);
-      if ((FIELDS as readonly string[]).includes(name)) this.#activate(name as FieldName);
+    if (act.startsWith("hindsight.sheet.field.")) {
+      const name = act.slice("hindsight.sheet.field.".length);
+      if (isTextField(name)) this.#active.set(name);
     }
   }
 
-  handleInput(data: string): void {
-    if (this.#disposed) return;
-    if (matchesKey(data, "escape")) {
+  handleKey(key: KeyEvent): boolean {
+    if (this.#disposed || key.kind === "release") return false;
+    if (key.id === "escape") {
       this.#close();
-      return;
+      return true;
     }
-    if (matchesKey(data, "ctrl+enter")) {
+    if (key.id === "ctrl+enter") {
       void this.#save();
-      return;
+      return true;
     }
-    if (matchesKey(data, "tab") || matchesKey(data, "shift+tab")) {
-      const order: readonly FieldName[] = TEXT_FIELDS;
-      const step = matchesKey(data, "shift+tab") ? order.length - 1 : 1;
-      const next = order[(order.indexOf(this.#active) + step) % order.length];
-      if (next !== undefined) this.#activate(next);
-      return;
+    if (key.id === "tab" || key.id === "shift+tab") {
+      if (this.#tab.peek() === "config") {
+        const step = key.id === "shift+tab" ? TEXT_FIELDS.length - 1 : 1;
+        const current = this.#active.peek();
+        const next = TEXT_FIELDS[(TEXT_FIELDS.indexOf(current) + step) % TEXT_FIELDS.length];
+        if (next !== undefined) this.#active.set(next);
+      } else {
+        this.#tab.set("config");
+      }
+      return true;
     }
-    // 预算字段没有输入框：键盘输入对它无意义，忽略而不是偷偷改一个隐藏的值。
-    if (this.#active !== "recallBudget") this.#editorFor(this.#active).handleInput(data);
+    if (this.#tab.peek() !== "config" || nativeRendering()) return false;
+    const active = this.#active.peek();
+    const edited = editLineKey(this.#fields.peek()[active], key);
+    if (edited === undefined) return false;
+    this.#setFieldLine(active, edited);
+    return true;
   }
 
-  // ── 描述 ──────────────────────────────────────────────────
-
-  describe(): NativeNode {
-    if (this.#described !== undefined) return this.#described;
-    const children: NativeChild[] = [
-      segmentedTabs(
-        {
-          items: [
-            { id: "config", label: "Configuration" },
-            { id: "queue", label: "Retry Queue" },
-          ],
-          active: this.#tab,
-        },
-        "tabs",
-      ),
-      this.#tab === "config" ? this.#describeConfig() : this.#describeQueue(),
-    ];
-    if (this.#notice !== undefined) {
-      children.push(textNode([span(this.#notice, this.#noticeTone)], { wrap: "word" }));
-    }
-    this.#described = node("col", { gap: "md", role: `${SHEET_ROLE}.body` }, children);
-    return this.#described;
+  handlePaste(paste: PasteEvent): boolean {
+    if (this.#disposed || this.#tab.peek() !== "config" || nativeRendering()) return false;
+    const singleLine = paste.text.replace(/\r?\n/g, " ");
+    const active = this.#active.peek();
+    const current = this.#fields.peek()[active];
+    const nextText = `${current.text.slice(0, current.cursor)}${singleLine}${current.text.slice(current.cursor)}`;
+    this.#setFieldLine(active, { text: nextText, cursor: current.cursor + singleLine.length });
+    return true;
   }
 
-  #describeConfig(): NativeNode {
-    const children: NativeChild[] = [
+  // ── 节点树 ──────────────────────────────────────────────────
+
+  #buildNode(): UiNode<"overlay"> {
+    const body = el(
+      "col",
+      {
+        gap: "md",
+        role: `${SHEET_ROLE}.body`,
+        children: [
+          segmentedTabs(
+            {
+              items: [
+                { id: "config", label: "Configuration" },
+                { id: "queue", label: "Retry Queue" },
+              ],
+              active: () => this.#tab(),
+              onSelect: (item) => this.selectTab(item === "queue" ? "queue" : "config"),
+            },
+            "tabs",
+          ),
+          () => (this.#tab() === "config" ? this.#buildConfig() : this.#buildQueue()),
+          () => {
+            const notice = this.#notice();
+            return notice === undefined ? null : textNode([span(notice.text, notice.tone)], { wrap: "word" });
+          },
+          textNode([span("Esc closes · Tab switches field · Ctrl+Enter saves", "dim")], { truncate: "end" }),
+        ],
+      },
+      "body",
+    );
+
+    return el(
+      "overlay",
+      {
+        anchor: "center",
+        size: "md",
+        modal: true,
+        role: SHEET_ROLE,
+        head: "Hindsight Console & Configuration",
+        onAction: (act) => this.handleAction(act),
+        onKey: (key) => this.handleKey(key),
+        onPaste: (paste) => this.handlePaste(paste),
+        children: body,
+      },
+      "sheet",
+    );
+  }
+
+  #buildConfig(): UiNode<"col"> {
+    const children: JSXNode[] = [
       textNode([span("Saving writes the project's .omp/omp-hindsight.json and rebuilds the runtime in place.", "muted")], {
         wrap: "word",
       }),
     ];
     for (const name of FIELDS) {
       if (name === "recallBudget") {
-        children.push(this.#describeBudget());
+        children.push(this.#buildBudget());
         continue;
       }
-      if (name === this.#active) {
-        const field = this.#fieldFor(name);
-        field.focused = this.focused;
-        children.push(field);
-      } else {
-        children.push(this.#describeFieldRow(name));
-      }
+      children.push(() => (this.#active() === name ? this.#buildActiveField(name) : this.#buildFieldRow(name)));
     }
-    children.push(this.#describePaths());
+    children.push(this.#buildPaths());
     children.push(
       actionBar([
-        actionButton("Cancel", "hindsight.sheet.cancel"),
+        actionButton("Cancel", "hindsight.sheet.cancel", {
+          onAction: () => this.#close(),
+        }),
         null,
         actionButton("Save configuration", "hindsight.sheet.save", {
           tone: "accent",
-          busy: this.#saving,
-          disabled: this.#saving ? "Saving" : undefined,
+          busy: () => this.#saving(),
+          disabled: () => (this.#saving() ? "Saving" : undefined),
+          onAction: () => void this.#save(),
         }),
       ]),
     );
-    return node("col", { gap: "sm", role: `${SHEET_ROLE}.config` }, children);
+    return el("col", { gap: "sm", role: `${SHEET_ROLE}.config`, children }, "config");
   }
 
-  #describeFieldRow(name: FieldName): NativeNode {
-    return node(
+  #buildActiveField(name: TextFieldName): UiNode<"col"> {
+    const spec = FIELD_SPECS[name];
+    return el(
+      "col",
+      {
+        gap: "xs",
+        role: "omp.form.field",
+        children: [
+          textNode([span(spec.label, "strong")], { truncate: "end" }),
+          el(
+            "input",
+            {
+              prompt: "> ",
+              sendable: false,
+              text: () => this.#fields()[name].text,
+              cursor: () => this.#fields()[name].cursor,
+              onEdit: (edit) => this.#applyEdit(name, edit),
+            },
+            `input.${name}`,
+          ),
+          textNode([span(spec.hint, "dim")], { wrap: "word" }),
+        ],
+      },
+      `field.${name}`,
+    );
+  }
+
+  #buildFieldRow(name: TextFieldName): UiNode<"row"> {
+    const spec = FIELD_SPECS[name];
+    return el(
       "row",
       {
         role: "omp.btn",
         actions: { click: `hindsight.sheet.field.${name}` },
-        title: FIELD_SPECS[name].label,
+        title: spec.label,
+        onAction: () => this.#active.set(name),
+        children: textNode(
+          () => [span(spec.label, "strong"), span(`: ${this.#fields()[name].text || "(empty)"}`, "muted")],
+          { truncate: "end" },
+        ),
       },
-      [
-        textNode([
-          span(FIELD_SPECS[name].label, "strong"),
-          span(`: ${this.#values[name] || "(empty)"}`, "muted"),
-        ], { truncate: "end" }),
-      ],
       name,
     );
   }
 
-  #describeBudget(): NativeNode {
+  #buildBudget(): UiNode<"col"> {
     const buttons = BUDGETS.map((value) =>
       actionButton(BUDGET_LABELS[value], `hindsight.sheet.budget.${value}`, {
-        tone: this.#values.recallBudget === value ? "accent" : undefined,
+        tone: () => (this.#budget() === value ? "accent" : undefined),
         title: FIELD_SPECS.recallBudget.hint,
+        onAction: () => this.#budget.set(value),
       }),
     );
-    return node("col", { gap: "xs", role: `${SHEET_ROLE}.budget` }, [
-      textNode([span(FIELD_SPECS.recallBudget.label, "strong"), span(`: ${this.#values.recallBudget}`, "muted")], {
-        truncate: "end",
-      }),
-      node("row", { gap: "sm", align: "center" }, buttons),
-      textNode([span(FIELD_SPECS.recallBudget.hint, "dim")], { wrap: "word" }),
-    ]);
+    return el(
+      "col",
+      {
+        gap: "xs",
+        role: `${SHEET_ROLE}.budget`,
+        children: [
+          textNode(
+            () => [span(FIELD_SPECS.recallBudget.label, "strong"), span(`: ${this.#budget()}`, "muted")],
+            { truncate: "end" },
+          ),
+          el("row", { gap: "sm", align: "center", children: buttons }),
+          textNode([span(FIELD_SPECS.recallBudget.hint, "dim")], { wrap: "word" }),
+        ],
+      },
+      "budget",
+    );
   }
 
   /** 只读门牌：让用户知道这些配置与队列在资源树里对应哪几条路径。 */
-  #describePaths(): NativeNode {
+  #buildPaths(): UiNode<"text"> {
     const runtime = getRuntime();
     const paths = ["hindsight://"];
     if (runtime !== undefined) {
       for (const bank of runtime.config.banks) paths.push(`hindsight://${bank.id}/stats`);
     }
-    return textNode([span("Internal paths (read-only):", "muted"), span(paths.join("  "), "mono dim")], {
+    return textNode([span("Internal paths (read-only):", "muted"), span(` ${paths.join("  ")}`, "mono dim")], {
       wrap: "word",
     });
   }
 
-  #describeQueue(): NativeNode {
+  #buildQueue(): UiNode<"col"> {
     const runtime = getRuntime();
-    const children: NativeChild[] = [
-      row(
-        [
-          textNode(
-            [
-              span("Local offline retry queue:", "muted"),
-              span(runtime?.queue.pendingPath ?? ".omp/retry-queue/pending", "mono dim"),
+    return el(
+      "col",
+      {
+        gap: "sm",
+        role: `${SHEET_ROLE}.queue`,
+        children: [
+          el("row", {
+            gap: "md",
+            align: "center",
+            children: [
+              textNode(
+                [
+                  span("Local offline retry queue:", "muted"),
+                  span(` ${runtime?.queue.pendingPath ?? ".omp/retry-queue/pending"}`, "mono dim"),
+                ],
+                { truncate: "end", grow: 1 },
+              ),
+              actionButton(
+                () => (this.#draining() ? "Resending" : "Resend now"),
+                "hindsight.sheet.drain",
+                {
+                  icon: "refresh",
+                  busy: () => this.#draining(),
+                  disabled: () =>
+                    getRuntime() === undefined ? "Runtime not loaded" : this.#draining() ? "Resending" : undefined,
+                  onAction: () => void this.#drain(),
+                },
+              ),
             ],
-            { truncate: "end", grow: 1 },
-          ),
-          actionButton(this.#draining ? "Resending" : "Resend now", "hindsight.sheet.drain", {
-            icon: "refresh",
-            busy: this.#draining,
-            disabled: runtime === undefined ? "Runtime not loaded" : this.#draining ? "Resending" : undefined,
           }),
+          () => this.#buildQueueBody(),
+          actionBar([null, actionButton("Close", "hindsight.sheet.cancel", { onAction: () => this.#close() })]),
         ],
-        { gap: "md", align: "center" },
-      ),
-    ];
-
-    const snapshot = this.#queue;
-    if (snapshot === null) {
-      children.push(
-        textNode(
-          [span("Runtime not loaded, so the local queue cannot be read: fill in and save the connection settings first.", "warning")],
-          { wrap: "word" },
-        ),
-      );
-    } else if (snapshot.pending.length === 0 && snapshot.failed.length === 0 && snapshot.corrupt.length === 0) {
-      children.push(
-        node("col", { gap: "xs", role: `${SHEET_ROLE}.queue.empty` }, [
-          textNode([span("Queue is empty", "strong")]),
-          textNode([span("Everything staged has been delivered to Hindsight asynchronously.", "muted")], { wrap: "word" }),
-        ]),
-      );
-    } else {
-      for (const entry of snapshot.pending) children.push(this.#describeQueueItem(entry, "pending"));
-      if (snapshot.failed.length > 0) {
-        children.push(textNode([span("Failed (will not be retried automatically)", "warning strong")]));
-        for (const entry of snapshot.failed) children.push(this.#describeQueueItem(entry, "failed"));
-      }
-      if (snapshot.corrupt.length > 0) {
-        children.push(textNode([span("Corrupt entries (left as-is under failed/)", "warning strong")]));
-        for (const name of snapshot.corrupt) {
-          children.push(textNode([span(name, "mono")], { truncate: "middle" }));
-        }
-      }
-    }
-
-    children.push(actionBar([null, actionButton("Close", "hindsight.sheet.cancel")]));
-    return node("col", { gap: "sm", role: `${SHEET_ROLE}.queue` }, children);
+      },
+      "queue",
+    );
   }
 
-  #describeQueueItem(entry: QueuedRetry, section: "pending" | "failed"): NativeNode {
+  #buildQueueBody(): JSXNode {
+    const snapshot = this.#queue();
+    if (snapshot === null) {
+      return textNode(
+        [span("Runtime not loaded, so the local queue cannot be read: fill in and save the connection settings first.", "warning")],
+        { wrap: "word" },
+      );
+    }
+    if (snapshot.pending.length === 0 && snapshot.failed.length === 0 && snapshot.corrupt.length === 0) {
+      return el("col", {
+        gap: "xs",
+        role: `${SHEET_ROLE}.queue.empty`,
+        children: [
+          textNode([span("Queue is empty", "strong")]),
+          textNode([span("Everything staged has been delivered to Hindsight asynchronously.", "muted")], { wrap: "word" }),
+        ],
+      });
+    }
+    const items: JSXNode[] = [];
+    for (const entry of snapshot.pending) items.push(this.#buildQueueItem(entry, "pending"));
+    if (snapshot.failed.length > 0) {
+      items.push(textNode([span("Failed (will not be retried automatically)", "warning strong")]));
+      for (const entry of snapshot.failed) items.push(this.#buildQueueItem(entry, "failed"));
+    }
+    if (snapshot.corrupt.length > 0) {
+      items.push(textNode([span("Corrupt entries (left as-is under failed/)", "warning strong")]));
+      for (const name of snapshot.corrupt) {
+        items.push(textNode([span(name, "mono")], { truncate: "middle" }));
+      }
+    }
+    return items;
+  }
+
+  #buildQueueItem(entry: QueuedRetry, section: "pending" | "failed"): UiNode<"col"> {
     const path = buildPath("queue/:id", { id: entry.id });
-    const children: NativeChild[] = [
+    const children: JSXNode[] = [
       textNode(
         [
           span(`bank ${entry.bank}`, "muted mono"),
@@ -553,65 +626,11 @@ export class HindsightSheet implements Component {
     if (entry.lastError !== undefined && entry.lastError.length > 0) {
       children.push(textNode([span(entry.lastError, "warning")], { wrap: "word" }));
     }
-    return node("col", { gap: "xs", role: `${SHEET_ROLE}.queue.${section}` }, children, entry.id);
-  }
-
-  invalidate(): void {
-    this.#described = undefined;
-    this.#rows = undefined;
-  }
-
-  render(width: number): readonly string[] {
-    if (this.#rows !== undefined) return this.#rows;
-    const { theme } = this;
-    const tabs = ["config", "queue"]
-      .map((id) => {
-        const label = id === "config" ? "Configuration" : "Retry Queue";
-        return id === this.#tab ? theme.bold(`[${label}]`) : ` ${label} `;
-      })
-      .join(" ");
-    const lines = [theme.bold("Hindsight Console & Configuration"), tabs, ""];
-    if (this.#tab === "config") {
-      for (const name of FIELDS) {
-        if (name === "recallBudget") {
-          lines.push(`${FIELD_SPECS.recallBudget.label}: ${this.#values.recallBudget}`);
-          continue;
-        }
-        if (name === this.#active) {
-          const field = this.#fieldFor(name);
-          field.focused = this.focused;
-          lines.push(...field.render(width));
-        } else {
-          lines.push(`${FIELD_SPECS[name].label}: ${this.#values[name]}`);
-        }
-      }
-    } else {
-      const snapshot = this.#queue;
-      if (snapshot === null) {
-        lines.push("Runtime not loaded; the local queue cannot be read.");
-      } else if (snapshot.pending.length === 0 && snapshot.failed.length === 0) {
-        lines.push("Queue is empty");
-      } else {
-        for (const entry of snapshot.pending) {
-          lines.push(`· bank ${entry.bank} · ${entry.state} · ${entry.attempts} attempt(s)`);
-        }
-        for (const entry of snapshot.failed) lines.push(`✗ bank ${entry.bank} · ${entry.lastError ?? "failed"}`);
-      }
-    }
-    if (this.#notice !== undefined) lines.push(theme.fg(this.#noticeTone, this.#notice));
-    lines.push(theme.fg("dim", "Esc closes · Tab switches field · mouse first"));
-    this.#rows = new Text(lines.join("\n"), 0, 0).render(width);
-    return this.#rows;
+    return el("col", { gap: "xs", role: `${SHEET_ROLE}.queue.${section}`, children }, entry.id);
   }
 
   dispose(): void {
-    if (this.#disposed) return;
     this.#disposed = true;
-    for (const field of this.#formFields.values()) field.dispose();
-    this.#formFields.clear();
-    this.#editors.clear();
-    this.#described = undefined;
-    this.#rows = undefined;
   }
 }
 

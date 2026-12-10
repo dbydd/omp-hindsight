@@ -1,24 +1,14 @@
 /**
  * aboveEditor 常驻状态条：一行说清连接状态、记忆库与待重发条数，右侧是两个入口按钮。
  *
- * 与 onlyne 同一条路子：`render` 与 `describe` 投影同一份模块数据，ANSI 行与 Tern 卡片
- * 不会各说一套；一个模块都不多画，因为这一行要长期占着输入框上方。
+ * 与 reactive `@oh-my-pi/pi-tui` 统一：一份 `UiNode` 树由 Tern 原生渲染与终端 painter
+ * 共用，状态轮询只写 signal，由框架按需重绘。
  */
 
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import {
-  type Component,
-  type NativeNode,
-  type NativeUiEvent,
-  type Theme,
-  node,
-  span,
-  text as textNode,
-  truncateToWidth,
-  visibleWidth,
-} from "@oh-my-pi/pi-tui";
-import { actionButton } from "./overlay-helpers.ts";
+import { getOwner, onCleanup, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { getRuntime, probeRuntime } from "../runtime.ts";
+import { actionButton, el, span, textNode } from "./overlay-helpers.ts";
 import { openHindsightSheet, type SheetHost } from "./sheet.ts";
 
 const WIDGET_KEY = "hindsight";
@@ -33,25 +23,25 @@ interface StatusView {
   readonly detail: string;
 }
 
-export class HindsightStatus implements Component {
+export class HindsightStatus {
+  readonly node: UiNode<"row">;
   #pending = 0;
   #timer: NodeJS.Timeout | undefined;
   #refreshing = false;
   #disposed = false;
-  #described: NativeNode | undefined;
-  #rows: readonly string[] | undefined;
+  readonly #viewSignal;
 
   constructor(
-    private readonly theme: Theme,
-    private readonly requestRender: () => void,
     private readonly ctx: ExtensionContext,
     private readonly host: SheetHost,
   ) {
+    this.#viewSignal = signal<StatusView>(this.#snapshot());
+    this.node = this.#buildNode();
     void this.#refresh();
     this.#timer = setInterval(() => void this.#refresh(), REFRESH_MS);
   }
 
-  #view(): StatusView {
+  #snapshot(): StatusView {
     const runtime = getRuntime();
     if (runtime === undefined) {
       return {
@@ -80,7 +70,7 @@ export class HindsightStatus implements Component {
    */
   async #refresh(): Promise<void> {
     if (this.#disposed || this.#refreshing) return;
-    const before = JSON.stringify(this.#view());
+    const before = JSON.stringify(this.#viewSignal.peek());
     this.#refreshing = true;
     try {
       const runtime = getRuntime();
@@ -93,81 +83,88 @@ export class HindsightStatus implements Component {
     } finally {
       this.#refreshing = false;
     }
-    if (JSON.stringify(this.#view()) === before) return;
-    this.#described = undefined;
-    this.#rows = undefined;
-    if (!this.#disposed) this.requestRender();
+    if (this.#disposed) return;
+    const next = this.#snapshot();
+    if (JSON.stringify(next) === before) return;
+    this.#viewSignal.set(next);
   }
 
-  describe(): NativeNode {
-    if (this.#described !== undefined) return this.#described;
-    const view = this.#view();
-    this.#described = node(
+  handleAction(act: string): void {
+    if (this.#disposed) return;
+    if (act === "hindsight.status.config" || act === "hindsight.status.queue") {
+      const tab = act === "hindsight.status.queue" ? "queue" : "config";
+      void openHindsightSheet(this.ctx, this.host, tab);
+    }
+  }
+
+  #buildNode(): UiNode<"row"> {
+    const view = this.#viewSignal;
+    return el(
       "row",
       {
         role: "omp.widget.hindsight",
         justify: "between",
         align: "center",
         gap: "md",
-        title: view.detail.length > 0 ? view.detail : undefined,
+        title: () => {
+          const detail = view().detail;
+          return detail.length > 0 ? detail : undefined;
+        },
+        onAction: (act) => this.handleAction(act),
+        children: [
+          el(
+            "row",
+            {
+              gap: "md",
+              align: "center",
+              children: [
+                textNode(
+                  () => {
+                    const current = view();
+                    return [span("●", current.tone), span(" Hindsight", "strong"), span(`: ${current.label}`, current.tone)];
+                  },
+                  { truncate: "end" },
+                ),
+                textNode(
+                  () => {
+                    const current = view();
+                    return [span(`Banks: ${current.banks}`, "muted"), span(` (${current.names})`, "dim")];
+                  },
+                  { truncate: "end" },
+                ),
+                textNode(
+                  () => {
+                    const current = view();
+                    return [span(`Retain Queue: ${current.pending}`, current.pending > 0 ? "warning" : "muted")];
+                  },
+                  { truncate: "end" },
+                ),
+              ],
+            },
+            "metrics",
+          ),
+          el(
+            "row",
+            {
+              gap: "sm",
+              align: "center",
+              children: [
+                actionButton("⚙️ 设置", "hindsight.status.config", {
+                  title: "打开基础配置",
+                  onAction: () => this.handleAction("hindsight.status.config"),
+                }),
+                actionButton("📋 队列", "hindsight.status.queue", {
+                  title: "查看本地重试队列",
+                  onAction: () => this.handleAction("hindsight.status.queue"),
+                }),
+              ],
+            },
+            "actions",
+          ),
+        ],
       },
-      [
-        node(
-          "row",
-          { gap: "md", align: "center" },
-          [
-            textNode([span("●", view.tone), span(" Hindsight", "strong"), span(`: ${view.label}`, view.tone)], {
-              truncate: "end",
-            }),
-            textNode([span(`Banks: ${view.banks}`, "muted"), span(` (${view.names})`, "dim")], { truncate: "end" }),
-            textNode([span(`Retain Queue: ${view.pending}`, view.pending > 0 ? "warning" : "muted")], {
-              truncate: "end",
-            }),
-          ],
-          "metrics",
-        ),
-        node(
-          "row",
-          { gap: "sm", align: "center" },
-          [
-            actionButton("⚙️ 设置", "hindsight.status.config", { title: "打开基础配置" }),
-            actionButton("📋 队列", "hindsight.status.queue", { title: "查看本地重试队列" }),
-          ],
-          "actions",
-        ),
-      ],
       "status",
     );
-    return this.#described;
-  }
-
-  handleNativeEvent(event: NativeUiEvent): void {
-    if (this.#disposed || event.type !== "action") return;
-    if (event.act === "hindsight.status.config" || event.act === "hindsight.status.queue") {
-      const tab = event.act === "hindsight.status.queue" ? "queue" : "config";
-      void openHindsightSheet(this.ctx, this.host, tab);
-    }
-  }
-
-  render(width: number): readonly string[] {
-    if (this.#rows !== undefined) return this.#rows;
-    const view = this.#view();
-    const { theme } = this;
-    const separator = theme.fg("muted", "  |  ");
-    const left = [
-      `${theme.fg(view.tone, "●")} ${theme.bold("Hindsight")}: ${theme.fg(view.tone, view.label)}`,
-      `Banks: ${theme.bold(String(view.banks))} ${theme.fg("muted", `(${view.names})`)}`,
-      `Retain Queue: ${theme.fg(view.pending > 0 ? "warning" : "success", String(view.pending))}`,
-    ].join(separator);
-    const right = theme.fg("accent", "[⚙ 设置]  [📋 队列]");
-    const padding = " ".repeat(Math.max(2, width - visibleWidth(left) - visibleWidth(right)));
-    this.#rows = [truncateToWidth(`${left}${padding}${right}`, width)];
-    return this.#rows;
-  }
-
-  invalidate(): void {
-    this.#described = undefined;
-    this.#rows = undefined;
   }
 
   dispose(): void {
@@ -177,8 +174,6 @@ export class HindsightStatus implements Component {
       clearInterval(this.#timer);
       this.#timer = undefined;
     }
-    this.#described = undefined;
-    this.#rows = undefined;
   }
 }
 
@@ -187,10 +182,12 @@ export function attachStatus(ctx: ExtensionContext, host: SheetHost): () => void
   let component: HindsightStatus | undefined;
   ctx.ui.setWidget(
     WIDGET_KEY,
-    (tui, theme) => {
+    () => {
       component?.dispose();
-      component = new HindsightStatus(theme, () => tui.requestRender(), ctx, host);
-      return component;
+      const status = new HindsightStatus(ctx, host);
+      component = status;
+      if (getOwner()) onCleanup(() => status.dispose());
+      return status.node;
     },
     { placement: "aboveEditor" },
   );
