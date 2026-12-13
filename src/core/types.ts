@@ -6,22 +6,44 @@
  * 类型没跟上时，配置会先被校验器拒绝，不会静默放行。
  */
 
-import type { OperationId } from "../../ssot/spec.ts";
+import type { ActionInputFields, PassiveTrigger, RecallMode, RoutingMode, ToolActionId } from "../../ssot/spec.ts";
 
 // ─────────────────────────────────────────────────────────────
-// 单工具输入（TOOL_PARAMETERS：严格四项）
+// 单工具输入：显式动作与四字段 legacy 形态的严格联合
 // ─────────────────────────────────────────────────────────────
 
-export interface HindsightToolInput {
-  /** 简短操作意图，唯一进入 System One 判定上下文的字段。 */
+export interface LegacyIntentInput {
+  readonly action?: never;
   readonly intent: string;
-  /** 大段正文；与 intent 隔离，不参与判定。 */
   readonly content?: string;
-  /** 本地文件相对路径指针；插件自己读文件，不经过模型。 */
   readonly file?: string;
-  /** 显式目标：`hindsight://...` 虚拟路径或 bank 短名。 */
   readonly target?: string;
 }
+
+export type ExplicitActionInput = {
+  [K in ToolActionId]: { readonly action: K; readonly intent?: string } & ActionInputFields[K];
+}[ToolActionId];
+
+export type HindsightToolInput = LegacyIntentInput | ExplicitActionInput;
+
+/** Wire field names accepted before decoding into HindsightToolInput. */
+export interface HindsightWireInput {
+  readonly action?: string;
+  readonly intent?: string;
+  readonly target?: string;
+  readonly content?: string;
+  readonly file?: string;
+  readonly query?: string;
+  readonly id?: string;
+  readonly lookupName?: string;
+  readonly name?: string;
+  readonly sourceQuery?: string;
+  readonly parentId?: string | null;
+  readonly tags?: readonly string[];
+  readonly refresh?: boolean;
+}
+
+export type { RecallMode, RoutingMode, ToolActionId };
 
 // ─────────────────────────────────────────────────────────────
 // 配置域类型（键名与 CONFIG_KEYS 一一对应）
@@ -46,6 +68,8 @@ export type RecallContextStrategy = "adaptive" | "user_only";
 export type ObservationScopes =
   | "per_tag"
   | "combined"
+  | "all_tags"
+  | "all_tags_strict"
   | "all_combinations"
   | "shared"
   | string[][];
@@ -68,6 +92,7 @@ export interface BankRetainConfig {
 }
 
 export interface BankConfig {
+  readonly recallBankId?: string;
   /** 唯一短名：资源树第一段与 judge 选项都用它。 */
   readonly id: string;
   /**
@@ -92,6 +117,18 @@ export interface PathMappingConfig {
 }
 
 export interface HindsightConfig {
+  /** Editor-only schema reference; no runtime behavior. */
+  readonly schema?: string;
+  readonly routingMode: RoutingMode;
+  readonly recallMode: RecallMode;
+  readonly passiveTriggers: readonly PassiveTrigger[];
+  readonly passiveCadence: "every-turn" | "every-n-turns";
+  readonly retainNudge: boolean;
+  readonly recallModelRole: string;
+  readonly recallEffort?: "lo" | "med" | "hi";
+  readonly recallSearchHints: readonly string[];
+  readonly recallFallback: "programmatic" | "diagnostic";
+  readonly warnings?: readonly ConfigProblem[];
   readonly baseUrl: string;
   /** 密钥只存在环境变量里；配置对象从不持有明文。 */
   readonly apiKeyEnvVar: string;
@@ -110,7 +147,7 @@ export interface HindsightConfig {
   readonly recallContextRoles: readonly string[];
   readonly recallContextStrategy: RecallContextStrategy;
   readonly recallBudget: string;
-  /** 自动召回的触发点：prompt | turn-end | interval。 */
+  /** Normalized legacy trigger compatibility view. */
   readonly recallTriggers: readonly string[];
   /** 子代理是否可自动召回（召回只读，写操作仍由 INV-6 拦截）。 */
   readonly recallInSubagents: boolean;
@@ -124,7 +161,6 @@ export interface HindsightConfig {
   readonly recallAntiPatternLimit: number;
   readonly recallPreviewChars: number;
   readonly recallTimeoutMs: number;
-  readonly recallMode: string;
   readonly recallEveryNTurns: number;
   readonly recallMinIntervalMs: number;
   readonly injectTimeoutMs: number;
@@ -190,6 +226,10 @@ export interface RecallReceipt {
   readonly matchCount: number;
   readonly facts: readonly RecallFact[];
   readonly chunkPaths: readonly InternalPath[];
+  readonly reached?: readonly string[];
+  readonly failed?: readonly string[];
+  readonly reason?: string;
+  readonly engine?: "programmatic" | "judge";
 }
 
 export interface KnowledgePageReceipt {
@@ -201,7 +241,44 @@ export interface KnowledgePageReceipt {
   readonly operationId: string;
 }
 
-export type Receipt = RetainReceipt | RecallReceipt | KnowledgePageReceipt;
+export interface DelegatedRecallReceipt {
+  readonly kind: "delegated_recall";
+  readonly requestId: string;
+  readonly agentId: string;
+  readonly jobId?: string;
+  readonly disposition: "started" | "joined" | "reused";
+}
+
+export interface RecallDiagnosticReceipt {
+  readonly kind: "recall_dispatch" | "recall_unavailable" | "recall_disabled" | "ambiguous_target" | "partial_outcome";
+  readonly code: string;
+  readonly reason: string;
+  readonly engine?: RecallMode;
+  readonly trigger?: "explicit" | "post-compaction" | "context" | "turn-end";
+  readonly fallback?: "programmatic" | "diagnostic";
+  readonly reached?: readonly string[];
+  readonly failed?: readonly string[];
+}
+
+export type Receipt = RetainReceipt | RecallReceipt | KnowledgePageReceipt | DelegatedRecallReceipt | RecallDiagnosticReceipt;
+
+export interface ActionSuccess {
+  readonly status: "ok";
+  readonly action: ToolActionId;
+  readonly bank: string;
+  readonly paths: readonly InternalPath[];
+  readonly receipt: Receipt | null;
+  readonly content: string | null;
+}
+
+export type ActionOutcome =
+  | ActionSuccess
+  | { readonly status: "hint"; readonly hint: HeuristicHint };
+
+/** Core-neutral extension point; plugin composition supplies recall interception. */
+export interface ToolPorts {
+  readonly onRecall?: (query: string, banks: readonly BankConfig[], explicitTarget: boolean) => Promise<ActionOutcome>;
+}
 
 /** HINT_TEMPLATES 的运行时形态：诊断 + 可直接照抄的下一步调用。 */
 export interface HeuristicHint {
@@ -214,8 +291,8 @@ export interface HeuristicHint {
 // judge 判定结果
 // ─────────────────────────────────────────────────────────────
 
-/** 一次判定最终要执行的动作；取值集合就是 OPERATIONS 的键。 */
-export type ActionId = OperationId;
+/** Executable identity; historical OperationId remains URL capability vocabulary only. */
+export type ActionId = ToolActionId;
 
 export interface JudgeDecision {
   readonly questionId: string;

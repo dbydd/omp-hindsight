@@ -1,11 +1,14 @@
 /**
  * 提示词资源包（Prompt Pack）：把 judge 判据、解构器系统提示、召回重排指令与工具文案
- * 从代码里剥离成磁盘上的 Markdown，按「内置默认 → 全局覆盖 → 项目覆盖 → 显式指定」分层合并。
+ * 收成一份按目录分层的资源。
  *
- * 覆盖粒度是文件：某一层只放 `judge/action_family.md`，就只有那道题被替换，其余题目
- * 仍来自内置包；同一道题里，`# Criteria` 下的每个选项各覆盖各的，没写的选项保留默认。
+ * 分层顺序：内置 → 全局 `~/.omp/agent/hindsight-prompts/` → 项目 `<cwd>/.omp/prompts/hindsight/`
+ * → 配置项 `promptPack`。每份文件独立覆盖，没覆盖的项回退上一层。
  *
- * `pack.json` 只是给人看的元信息（名称、版本、说明），加载只认文件约定，不依赖它。
+ * judge 判据与工具文案是两条独立的加载路径：注册工具只需要 guidance，默认 direct 路径
+ * 不解析、不校验 judge Markdown。judge 按题惰性读取——取某一题的副本时才读盘，完整性
+ * 检查发生在那一刻（以及 `judgePackProblems` 的显式校验里），所以 legacy 通道没被选中
+ * 时，`packs/*\/judge/*.md` 一个字节都不会被读。
  */
 
 import { readFileSync } from "node:fs";
@@ -20,6 +23,7 @@ export interface JudgePrompt {
 }
 
 export interface PromptPack {
+  /** 按题惰性读取：访问某一题才读该题的 Markdown 并校验完整性。 */
   readonly judge: Readonly<Record<JudgeQuestionId, JudgePrompt>>;
   readonly decomposer: { readonly system: string };
   readonly recall: { readonly rerankInstructions: string };
@@ -126,30 +130,73 @@ function readJudge(dir: string, questionId: JudgeQuestionId): JudgeFileCopy | nu
   return text === null ? null : parseJudgeFile(text);
 }
 
-function mergeJudge(base: JudgePrompt, overlay: JudgeFileCopy): JudgePrompt {
-  return {
-    instructions: overlay.instructions ?? base.instructions,
-    criteria: { ...base.criteria, ...overlay.criteria },
-  };
-}
+/** 低优先级目录在前：后面的层逐项覆盖题面与判据，未覆盖的项沿用下层。 */
+function loadJudgeQuestion(dirs: readonly string[], questionId: JudgeQuestionId): JudgePrompt {
+  const spec = JUDGE_QUESTIONS.find((candidate) => candidate.id === questionId);
+  let instructions: string | null = null;
+  const criteria: Record<string, string> = {};
 
-function applyLayer(base: PromptPack, dir: string): PromptPack {
-  const judge = { ...base.judge };
-  for (const spec of JUDGE_QUESTIONS) {
-    const questionId = spec.id as JudgeQuestionId;
+  for (const dir of dirs) {
     const copy = readJudge(dir, questionId);
     if (copy === null) continue;
-    judge[questionId] = mergeJudge(base.judge[questionId], copy);
+    if (copy.instructions !== null) instructions = copy.instructions;
+    Object.assign(criteria, copy.criteria);
   }
+
+  if (instructions === null) {
+    throw new Error(`提示词包缺少 judge/${questionId}.md 的 Instructions`);
+  }
+  if (spec !== undefined && Array.isArray(spec.optionsFrom)) {
+    const missing = spec.optionsFrom.filter((option) => criteria[option] === undefined);
+    if (missing.length > 0) {
+      throw new Error(`提示词包 judge/${questionId}.md 缺少判据 ${missing.join(", ")}`);
+    }
+  }
+  return { instructions, criteria };
+}
+
+/**
+ * 惰性 judge 视图：每道题一个 getter，第一次访问才读盘并校验。属性保持可枚举，
+ * `Object.entries` / `toEqual` 仍能像普通对象一样工作。
+ */
+function lazyJudge(
+  load: (questionId: JudgeQuestionId) => JudgePrompt,
+): Readonly<Record<JudgeQuestionId, JudgePrompt>> {
+  const cache = new Map<JudgeQuestionId, JudgePrompt>();
+  const target: Record<string, JudgePrompt> = {};
+  for (const spec of JUDGE_QUESTIONS) {
+    const questionId = spec.id as JudgeQuestionId;
+    Object.defineProperty(target, questionId, {
+      enumerable: true,
+      configurable: false,
+      get: () => {
+        const cached = cache.get(questionId);
+        if (cached !== undefined) return cached;
+        const copy = load(questionId);
+        cache.set(questionId, copy);
+        return copy;
+      },
+    });
+  }
+  return target as Readonly<Record<JudgeQuestionId, JudgePrompt>>;
+}
+
+/** 单文件文本项的逐层覆盖；内置层缺失就是资源包缺陷，直接抛。 */
+function layeredBlock(dirs: readonly string[], relative: string): string {
+  let value: string | null = null;
+  for (const dir of dirs) value = readBlock(dir, relative) ?? value;
+  if (value === null) throw new Error(`内置提示词包缺少 ${relative}`);
+  return value;
+}
+
+function loadPack(dirs: readonly string[]): PromptPack {
   return {
-    judge,
-    decomposer: { system: readBlock(dir, "decomposer/system.md") ?? base.decomposer.system },
-    recall: {
-      rerankInstructions: readBlock(dir, "recall/rerank.md") ?? base.recall.rerankInstructions,
-    },
+    judge: lazyJudge((questionId) => loadJudgeQuestion(dirs, questionId)),
+    decomposer: { system: layeredBlock(dirs, "decomposer/system.md") },
+    recall: { rerankInstructions: layeredBlock(dirs, "recall/rerank.md") },
     guidance: {
-      toolDescription: readBlock(dir, "guidance/tool_description.md") ?? base.guidance.toolDescription,
-      retainNudgeText: readBlock(dir, "guidance/retain_nudge.md") ?? base.guidance.retainNudgeText,
+      toolDescription: layeredBlock(dirs, "guidance/tool_description.md"),
+      retainNudgeText: layeredBlock(dirs, "guidance/retain_nudge.md"),
     },
   };
 }
@@ -158,45 +205,48 @@ function applyLayer(base: PromptPack, dir: string): PromptPack {
 // 内置包
 // ─────────────────────────────────────────────────────────────
 
-function requiredBlock(relative: string): string {
-  const text = readBlock(BUILTIN_DIR, relative);
-  if (text === null) throw new Error(`内置提示词包缺少 ${relative}`);
-  return text;
-}
-
-function loadBuiltin(): PromptPack {
-  const judge: Record<JudgeQuestionId, JudgePrompt> = {} as Record<JudgeQuestionId, JudgePrompt>;
-  for (const spec of JUDGE_QUESTIONS) {
-    const questionId = spec.id as JudgeQuestionId;
-    const copy = readJudge(BUILTIN_DIR, questionId);
-    if (copy === null || copy.instructions === null) {
-      throw new Error(`内置提示词包缺少 judge/${questionId}.md 的 Instructions`);
-    }
-    if (Array.isArray(spec.optionsFrom)) {
-      const missing = spec.optionsFrom.filter((option) => copy.criteria[option] === undefined);
-      if (missing.length > 0) {
-        throw new Error(`内置提示词包 judge/${questionId}.md 缺少判据 ${missing.join(", ")}`);
-      }
-    }
-    judge[questionId] = { instructions: copy.instructions, criteria: copy.criteria };
-  }
-  return {
-    judge,
-    decomposer: { system: requiredBlock("decomposer/system.md") },
-    recall: { rerankInstructions: requiredBlock("recall/rerank.md") },
-    guidance: {
-      toolDescription: requiredBlock("guidance/tool_description.md"),
-      retainNudgeText: requiredBlock("guidance/retain_nudge.md"),
-    },
-  };
-}
-
 let builtin: PromptPack | undefined;
 
-/** 同步提供：judge 的默认判据与工具文案在模块加载期就要能取到，不依赖会话装配。 */
+/**
+ * 同步提供内置包：工具注册与运行时默认值在模块加载期就要能取到。
+ * guidance/decomposer/recall 立即读取；judge 每题惰性读取，不碰 `packs/default/judge/**`。
+ */
 export function getBuiltinPromptPack(): PromptPack {
-  builtin ??= loadBuiltin();
+  builtin ??= loadPack([BUILTIN_DIR]);
   return builtin;
+}
+
+// ─────────────────────────────────────────────────────────────
+// 完整性校验（legacy 通道与资源包测试用）
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 逐题检查 judge Markdown：题面存在，SSOT 登记的静态选项都有判据。
+ * 返回人类可读的问题列表；空数组表示完整。只有这里与真正取题时才会读 judge 文件。
+ */
+export function judgePackProblems(pack: PromptPack): readonly string[] {
+  const problems: string[] = [];
+  for (const spec of JUDGE_QUESTIONS) {
+    const questionId = spec.id as JudgeQuestionId;
+    let copy: JudgePrompt;
+    try {
+      copy = pack.judge[questionId];
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error));
+      continue;
+    }
+    if (copy.instructions.trim().length === 0) {
+      problems.push(`judge/${questionId}.md 缺少 Instructions`);
+      continue;
+    }
+    if (!Array.isArray(spec.optionsFrom)) continue;
+    for (const option of spec.optionsFrom) {
+      if ((copy.criteria[option] ?? "").trim().length === 0) {
+        problems.push(`judge/${questionId}.md 缺少判据 ${option}`);
+      }
+    }
+  }
+  return problems;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -220,6 +270,9 @@ const cache = new Map<string, PromptPack>();
 /**
  * 解析当前生效的提示词包。同一份配置只读一次盘：包内容在进程内缓存，改包后重启
  * 会话进程才生效，与 omp 对扩展代码的加载粒度一致。
+ *
+ * 每次注册/会话各自给出自己的 cwd 与显式包，缓存键完整覆盖这三层根目录，
+ * 因此不同会话不会读到彼此的覆盖。
  */
 export function loadPromptPack(options: LoadPromptPackOptions): PromptPack {
   const globalDir = options.globalDir ?? defaultPromptGlobalDir();
@@ -228,11 +281,9 @@ export function loadPromptPack(options: LoadPromptPackOptions): PromptPack {
   const cached = cache.get(key);
   if (cached !== undefined) return cached;
 
-  let pack = getBuiltinPromptPack();
-  pack = applyLayer(pack, globalDir);
-  // 项目覆盖根：工作区里靠 `.omp` 收拢插件资产，`hindsight/` 是插件自己的命名空间。
-  pack = applyLayer(pack, join(options.cwd, ".omp", "prompts", "hindsight"));
-  if (explicit !== null) pack = applyLayer(pack, explicit);
+  const dirs = [BUILTIN_DIR, globalDir, join(options.cwd, ".omp", "prompts", "hindsight")];
+  if (explicit !== null) dirs.push(explicit);
+  const pack = loadPack(dirs);
   cache.set(key, pack);
   return pack;
 }

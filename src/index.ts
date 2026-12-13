@@ -6,19 +6,21 @@
  */
 
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { lifecycleHost, registerLifecycle } from "./plugin/lifecycle.ts";
-import { setRecallLogger } from "./plugin/recall.ts";
+import { createLifecycleHost, registerLifecycle } from "./plugin/lifecycle.ts";
+import { recallInline, setRecallLogger } from "./plugin/recall.ts";
+import { createRecallService } from "./plugin/recall-service.ts";
 import { registerHindsightTool, registerRetainNudge } from "./plugin/tool.ts";
 import { registerMessageRenderer, registerUi } from "./plugin/ui/index.ts";
 import { registerHindsightUrls } from "./plugin/url.ts";
 
 export default function ompHindsight(pi: ExtensionAPI): void {
   setRecallLogger(pi.logger);
-  // 资源树是只读的进程级能力：handler 无状态，注册一次即可覆盖所有会话。
-  registerHindsightUrls();
-  registerHindsightTool(pi);
+  const recall = createRecallService(pi, recallInline);
+  // Protocol handlers are process-wide; pi also installs the native read query rewrite.
+  registerHindsightUrls(pi);
+  registerHindsightTool(pi, recall);
   registerRetainNudge(pi);
   registerMessageRenderer(pi);
-  registerLifecycle(pi);
-  registerUi(pi, lifecycleHost);
+  registerLifecycle(pi, recall);
+  registerUi(pi, createLifecycleHost(pi));
 }

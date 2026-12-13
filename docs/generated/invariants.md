@@ -1,22 +1,28 @@
 # 不变量
 
-> 由 `ssot/gen.ts` 从 `ssot/spec.ts`（SPEC_VERSION 1.0.0）生成，不要手改。
+> 由 `ssot/gen.ts` 从 `ssot/spec.ts`（SPEC_VERSION 3.0.0）生成，不要手改。
 > 源切片：`INVARIANTS`
 
 
 | 编号 | 约束 | 检查方式 |
 | --- | --- | --- |
-| INV-1 | 每个操作要么有 judge 判据，要么只经资源树或命令触达 | OPERATIONS[*].judgeKey 在文本模块中存在 |
-| INV-2 | 工具能返回的信息必有路径 | 每个 OPERATIONS[*].returns 的模式在 PATH_ROUTES 中存在 |
-| INV-3 | 写操作必须落在 retain.mode 允许的 bank | write 操作执行前校验 bank 配置 |
-| INV-4 | judge 不发明选项 | 判定结果必须属于当轮问题选项集合 |
-| INV-5 | 代码读到的配置键都在 CONFIG_KEYS 中 | 配置读取函数只接受 keyof CONFIG_KEYS |
-| INV-6 | 子代理不能执行写操作 | write 操作在 ctx.agent.kind === 'sub' 时拒绝 |
-| INV-7 | 自动路径失败不抛错直达 agent | lifecycle 与 recall 入口全部 try/catch 并记 FAILURE_MODES |
-| INV-8 | 库内数据叶不可变，运维视图可变 | PATH_ROUTES.immutable 与 handler 返回一致 |
-| INV-9 | 依赖只从 entry 经 adapter 指向 core | 模块 import 图无反向边 |
-| INV-10 | observationScopes 必填，不给静默默认 | 配置校验拒绝缺失，插件静止于 INVALID_CONFIG |
-| INV-11 | 单工具参数仅限 intent/content/file/target 四项，严禁暴露宽泛 meta | TOOL_PARAMETERS 严格为四项且必需性自洽 |
-| INV-12 | 长篇载荷（content/file）严禁进入 System One 判定上下文 | CONTEXT_PROJECTIONS[*].forbidden 包含 payload_text |
-| INV-13 | 失败反馈必须携带启发式修复调用模板 | HINT_TEMPLATES 覆盖全部失败模式建议 |
-| INV-14 | 本地到云端的文档同步由 Agent 管理，插件不做异步异构双向同步 | CONFIG_KEYS 不含 pathMapping，核心层无文件监控与写回钩子 |
+| INV-1 | Every executable action has one typed identity, slots, effect, disposition and return route | TOOL_ACTIONS is total and legacy judge IDs map into it |
+| INV-2 | Every tool-returned artifact has a registered canonical route | Each TOOL_ACTIONS return normalizes to PATH_ROUTES |
+| INV-3 | Every write is bound to one explicitly resolved eligible bank and target | Write planner/executor rechecks bank, leaf, access and retain policy before effects |
+| INV-4 | Legacy judges choose only declared options; default routes invoke no plugin judge | Decision validation uses JUDGE_QUESTIONS; default import/runtime tests forbid judge initialization |
+| INV-5 | All config keys, enum values, array items, ranges and migrations are registered | Parser derives validation from CONFIG_KEYS and merges normalized layers before defaults |
+| INV-6 | Every subagent is write-denied and recall children are anti-recursion guarded | Subagent guard precedes payload IO; before_subagent_spawn blocks recall descendants from spawning more recall tasks |
+| INV-7 | Passive failures are visible diagnostics and never interrupt the main turn; denial/abort never bypass policy | Lifecycle/dispatch journals one precise outcome and does not fall back after denial or cancellation |
+| INV-8 | Route metadata declares actual visibility and mutability; scheme default is conservatively mutable | Every resolved InternalResource carries PATH_ROUTES immutable/scope; host presentation semantics only |
+| INV-9 | Dependencies flow entry → adapter → core; core imports no omp host API | MODULES and implementation import graph contain no reverse edge |
+| INV-10 | Observation scopes are required and never silently defaulted | Merged config validation rejects missing banks[].retain.scopes |
+| INV-11 | One strict finite wire shape decodes to explicit actions or the four-key legacy form | TOOL_PARAMETERS is finite; ActionInputFields enforces required alternatives and rejects inapplicable fields |
+| INV-12 | Long payload text, file bytes and chat transcripts never enter legacy judge context | All legacy projections forbid payload_text/full_chat_transcript; direct payloads bypass classification |
+| INV-13 | Failures provide meaningful diagnosis and a directly usable repair action | Every HINT_TEMPLATES entry has scenario, diagnosis and suggestedAction |
+| INV-14 | No chat transcript export, history synchronization, or pathMapping revival | Retain never writes intent/transcript/instructions; no file watcher or pathMapping implementation |
+| INV-15 | Defaults perform zero plugin judge and zero startup memory retrieval | routingMode=direct, recallMode=subagent, passiveTriggers=[post-compaction], retainNudge=false |
+| INV-16 | Only configured post-compaction is passive by default; optional lanes are explicit opt-ins | No startup/switch/context/turn-end retrieval without matching passiveTriggers |
+| INV-17 | Reservations are synchronous and idempotent per owner, branch and compaction anchor | Request key includes owner/boundary/generation; compaction key includes exact committed event ID |
+| INV-18 | Passive recall delivery is custom-attributed to the agent in its owning session | RECALL_FENCE.role=custom; no synthetic user messages or duplicate summaries |
+| INV-19 | Delegation uses a true conversation fork, including after compaction, and the native omp modelRoles chain | before_subagent_spawn stages SessionManager.forkFrom; recallModelRole resolves memory then smol then inherited model |
+| INV-20 | recallMode=off, invalid config, disabled banks and policy denial dominate every engine fallback | Recall disabled returns recall_disabled without agent, programmatic or judge execution |

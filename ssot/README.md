@@ -12,7 +12,8 @@ SSOT 的办法不是"文档不要重复"，而是**重复由机器生成**：取
 
 | SSOT 切片 | 唯一职责 | 派生到 | 漂移如何暴露 |
 |---|---|---|---|
-| `OPERATIONS` | 模型可触达的动作集合 | 工具参数校验、judge 选项、审批级别、返回值模板、slash 子命令表 | judge 选项集合与操作目录不等 → `check` 报差异 |
+| `TOOL_ACTIONS` | 唯一可执行动作身份、slots/alternatives 与 return routes |
+| `OPERATIONS` | 历史 URL/命令能力词汇；不再作为可执行身份 | 工具参数校验、judge 选项、审批级别、返回值模板、slash 子命令表 | judge 选项集合与操作目录不等 → `check` 报差异 |
 | `PATH_ROUTES` | 资源树的全部路由 | internal url handler 的匹配表、文档路径表、`enumerate` 展开 | 代码里出现未登记模式 → `check` 扫 handler 的 pattern 字面量 |
 | `CONFIG_KEYS` | 每个配置键的形态与作用域 | 配置加载与校验、`hindsight://plugin/config` 渲染、文档配置表 | 读取未登记键 → 类型层面拒绝（`keyof`） |
 | `JUDGE_QUESTIONS` | 决策点结构 | judge 提问流程、选项来源解析、判定合法性校验 | 判定值不在选项集 → 运行时拒绝并记日志 |
@@ -32,7 +33,7 @@ SSOT 的办法不是"文档不要重复"，而是**重复由机器生成**：取
 
 **不变量层（运行期可检查）**。`INVARIANTS` 十条规定系统在什么条件下算正确。它们不是文档口号，每条都带 `check` 字段说明怎么验证，`ssot/check.ts` 实现为可执行断言。
 
-**派生层（生成物）**。文档里的表格、judge 的选项集合、配置说明都由 `ssot/gen.ts` 从 `spec.ts` 生成到 `docs/generated/`（五份：operations / paths / config / invariants / runtime）。生成物不手改，`gen.ts --check` 比较生成结果与仓库现状，不等即失败。
+**派生层（生成物）**。文档里的表格、judge 的选项集合、配置说明都由 `ssot/gen.ts` 从 `spec.ts` 生成到 `docs/generated/`（五份：operations / paths / config / invariants / runtime）；根目录 `hindsight.schema.json` 同样由 `CONFIG_KEYS` 生成。配置文档按 `section` 分组，JSON Schema 在根与 bank 层禁止未登记键。生成物不手改，`gen.ts --check` 比较六份生成结果与仓库现状，不等即失败。
 
 ## 4. 十三个不变量的读法
 
@@ -56,7 +57,7 @@ SSOT 的办法不是"文档不要重复"，而是**重复由机器生成**：取
 1. **静态字面量扫描**：源码里出现的 `hindsight://` 模式、队列状态字符串、操作 id 字面量，必须能在 SSOT 中找到登记项。
 2. **类型检查**：`tsc -p tsconfig.json` 覆盖 `satisfies` 约束与字面量联合类型。当前 `include` 只含 `spec.ts`（事实源不该依赖 Node 类型）；`check.ts` / `gen.ts` 由 bun 执行验证。实现期把 `include` 扩到 `src/` 并补 `@types/node`，`OperationId`、`QueueState` 的 switch 必须在同一次检查里穷尽。
 3. **不变量断言**：`INVARIANTS` 逐条实现为函数，任一失败即非零退出。
-4. **文档生成比对**：`bun ssot/gen.ts --check` 渲染五份文档并与仓库逐字节比较；差异时提示重新生成，多余文件同样报出。**已实现**（`bun ssot/gen.ts` 生成）。
+4. **文档生成比对**：`bun ssot/gen.ts --check` 渲染五份文档及 `hindsight.schema.json` 并与仓库逐字节比较；差异时提示重新生成，多余文件同样报出。**已实现**（`bun ssot/gen.ts` 生成）。
 5. **依赖方向检查**：解析 `MODULES` 的 import 图，确认不存在 `core → adapter`、`core → entry`、`adapter → entry` 的边。
 
 一条命令跑完当前可执行的全部检查：`bun run verify`（类型检查 + 自洽检查 + 生成物比对）。CI 与本地提交前各跑一次；第 4 类失败时给出的是"重新生成并提交"，不是讨论。

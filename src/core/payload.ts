@@ -403,3 +403,23 @@ export async function buildRetainPayloadFromStep(
   if (step.payload !== null) return buildInlinePayload(step.payload, bank);
   return null;
 }
+
+/** 空载荷判据：空字符串、纯空白字符串与空块数组都不算正文。 */
+export function isBlankRetainPayload(content: string | ContentBlock[]): boolean {
+  return typeof content === "string" ? content.trim().length === 0 : content.length === 0;
+}
+
+/**
+ * 显式 `retain` 的载荷来源：content 与 file 恰好一个。
+ *
+ * 与 legacy 的四字段形态不同，typed 动作不会回落到「从 intent 里切一段」——那样
+ * 会把一句指令当成正文写进库。调用方必须先通过 XOR 校验；这里只负责按来源读。
+ */
+export async function buildTypedRetainPayload(
+  source: { readonly content?: string; readonly file?: string },
+  bank: string,
+): Promise<RetainPayload | null> {
+  if (source.file !== undefined) return buildRetainPayloadFromFile(source.file, bank);
+  if (source.content !== undefined) return buildInlinePayload(source.content, bank);
+  return null;
+}

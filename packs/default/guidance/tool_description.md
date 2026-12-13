@@ -1,11 +1,11 @@
-The single surface for the Hindsight memory bank. Say what to do in one short intent: the judge model sees only the intent, so keep payload text, background, and preamble out of it.
+The single surface for the Hindsight memory bank: one tool, typed actions, plus a read-only `hindsight://` tree.
 
-Route the four inputs deliberately:
-- intent: one short natural-language action, including read-only questions ("why did we choose nemotron over bge", "what does figure 1 show") as well as writes ("retain this paper into vault"). A question is never a write; only an explicit save/store/record request retains.
-- content: the inline payload text to retain. Long text goes here, never into intent.
-- file: a local path whose bytes the plugin reads directly; use it for a paper, document, or report to ingest, never pasting its body into the call.
-- target: the strongest disambiguation anchor. Give a hindsight:// address or a configured bank short id whenever the target bank, page, folder, mental model, document, or operation is known.
+Call it with an explicit `action` whenever you know what you want. The action branch takes precedence: unknown keys, and fields that do not apply to the chosen action, are rejected instead of guessed. `intent` is the optional natural-language form used by legacy parsing (`routingMode: hybrid|judge`); it is required only when `action` is omitted, and it must stay one short instruction — payload text goes in `content`, local bytes in `file`, and the target bank or address in `target`.
 
-System meta information: questions about plugin configuration, active bank lists, or queue status do not require this tool. Read them directly via the resource tree: `read hindsight://plugin/config`, `read hindsight://`, or `read hindsight://queue`.
+Common actions: `recall {query, target?}`, `reflect {query, target}`, `retain {target, content|file, id?, tags?}`, `read {target}`, the `knowledge_base.*`, `mental_model.*` and `operation.*` families, `document.delete`, and the local `meta.status|config|banks|queue|help`.
 
-Retaining is not an end-of-session ritual: when a decision, a measured number with its provenance, a debugging root cause, or a reusable conclusion shows up mid-task, retain it right then in one call and keep working. Success returns a receipt plus hindsight:// addresses you can open with read; failure returns a diagnosis and the next call to copy.
+Recall is proactive and steerable. In `recallMode: subagent` an explicit recall forks a native omp subagent from the current conversation and returns a receipt with `agent://<agentId>` and `proc://<jobId>`. Keep doing non-blocked work immediately; call `wait` only if the memory answer blocks you. Steer it anytime with `write({path:"agent://<agentId>",content:"<follow-up>"})` instead of re-querying, and its native task result returns the evidence. Inline engines return facts and canonical links directly. Read-only actions require no extra approval; every mutation is exec-tier, so issue separate calls for distinct writes.
+
+Explore memory directly with `read`: `hindsight://` lists accessible banks, `hindsight://<bank>` lists its routes, and `hindsight://plugin/config`, `hindsight://plugin/status.json`, `hindsight://plugin/operations` show configuration, health and the local operation journal. Questions about configuration, banks or queue state do not need this tool at all — read those addresses.
+
+Retaining is not an end-of-session ritual: when a decision, a measured number with its provenance, a debugging root cause, or a reusable conclusion shows up mid-task, retain it right then in one call and keep working. Success returns a receipt plus `hindsight://` addresses you can open with `read`; failure returns a diagnosis and the next call to copy.

@@ -6,7 +6,6 @@
  * 直接抛给 agent（INV-13）。唯一的例外是未知异常：那是缺陷，照原样抛出。
  */
 
-import { HINT_TEMPLATES } from "../../ssot/spec.ts";
 import {
   HindsightRequestError,
   HindsightUnavailableError,
@@ -16,20 +15,35 @@ import {
 } from "./client.ts";
 import { inputAsStep, decomposeInput, type DecomposedStep, type DecomposerPort } from "./decomposer.ts";
 import {
+  hintFor,
+  isAdapterAction,
+  isEngineAction,
+  isWriteAction,
+  planToolInput,
+  planningPolicy,
+  writeGate,
+  type DirectToolPlan,
+  type EngineActionId,
+  type HintScenario,
+  type ToolPlan,
+  type ToolPlanningPolicy,
+} from "./direct.ts";
+import {
   decideAction,
   decideCardinality,
-  isWriteAction,
   type ExecutionEnv,
   type JudgeLimits,
   type JudgeOverrides,
   type JudgePort,
-  type ResolvedActionId,
   type UnresolvedReason,
 } from "./judge.ts";
 import { buildPath, matchPath } from "./paths.ts";
 import type { RetryQueue } from "./queue.ts";
 import {
+  assembleDirectSlots,
   assembleSlots,
+  directSlotFields,
+  type ActionParams,
   type ActionSlots,
   type KnowledgePageUpdateParams,
   type NameLookupPort,
@@ -45,10 +59,13 @@ import type {
   HindsightToolInput,
   InternalPath,
   KnowledgePageReceipt,
+  LegacyIntentInput,
   RecallFact,
   RecallReceipt,
   Receipt,
   RetainReceipt,
+  RoutingMode,
+  ToolActionId,
 } from "./types.ts";
 
 // ─────────────────────────────────────────────────────────────
@@ -56,8 +73,8 @@ import type {
 // ─────────────────────────────────────────────────────────────
 
 type ActionCall = {
-  readonly [Action in ResolvedActionId]: { readonly action: Action; readonly params: ActionSlots[Action] };
-}[ResolvedActionId];
+  readonly [Action in EngineActionId]: { readonly action: Action; readonly params: ActionSlots[Action] };
+}[EngineActionId];
 
 export interface ExecuteOptions {
   /** 资源树与回执里用的 bank 短名；缺省与 `bankId` 相同。 */
@@ -68,7 +85,7 @@ export interface ExecuteOptions {
 
 export interface ActionSuccess {
   readonly status: "ok";
-  readonly action: ResolvedActionId;
+  readonly action: ToolActionId;
   /** bank 短名（资源树第一段）；nothing 为空串。 */
   readonly bank: string;
   /** 执行完还能持久寻址的门牌。 */
@@ -81,7 +98,7 @@ export interface ActionSuccess {
 export type ActionOutcome = ActionSuccess | { readonly status: "hint"; readonly hint: HeuristicHint };
 
 export async function executeAction(
-  action: ResolvedActionId,
+  action: EngineActionId,
   bankId: string,
   params: unknown,
   client: HindsightHttpClient,
@@ -348,6 +365,12 @@ async function runAction(
         content: `已取消任务 ${operationId}；取消只中止还在排队或执行中的工作，已经写入库里的内容不受影响。`,
       });
     }
+
+    default: {
+      // 适配层动作（read/meta）不该进入 HTTP 执行器；走到这里说明派发层排错了。
+      const unhandled: never = call;
+      throw new Error(`executeAction 不处理适配层动作 ${JSON.stringify(unhandled)}`);
+    }
   }
 }
 
@@ -481,6 +504,22 @@ export interface ToolPorts {
   readonly queue?: RetryQueue;
   /** 判定题目与判据覆盖：供微调与测试注入。 */
   readonly judgeOverrides?: JudgeOverrides;
+  /**
+   * 召回协调器：插件装配总会提供。direct 召回传完整合规库列表（显式 target 时是单例），
+   * legacy 判定出的一步只传被判定的那个库。缺省时保留 standalone 的单库 HTTP recall。
+   */
+  readonly onRecall?: (query: string, banks: readonly BankConfig[], explicitTarget: boolean) => Promise<ActionOutcome>;
+  /** 审批时捕获的策略快照；执行必须用同一份，代际变了就是 policy_changed。 */
+  readonly policy?: ToolPlanningPolicy;
+  /** 路由模式覆盖：缺省取 `config.routingMode`。 */
+  readonly routingMode?: RoutingMode;
+  /** 审批阶段已经算好的计划：执行复用它，而不是重新猜一次。 */
+  readonly plan?: ToolPlan;
+  /**
+   * 适配层动作（`read` 与 meta.*）的派发口：资源视图与运行态只有 adapter 知道。
+   * 缺省时收到适配层动作会直接报错——那是装配错误，不是用户输入问题。
+   */
+  readonly dispatch?: (plan: DirectToolPlan) => Promise<ActionOutcome>;
 }
 
 /** 单步失败：多步请求里一步失败不该抹掉其余步骤的结果。 */
@@ -512,14 +551,184 @@ export async function executeToolInput(
   input: HindsightToolInput,
   config: HindsightConfig,
   client: HindsightHttpClient,
-  judgePort: JudgePort,
+  judgePort: JudgePort | undefined,
   env: ExecutionEnv,
   ports: ToolPorts = {},
+): Promise<ToolOutcome> {
+  const plan = ports.plan ?? planToolInput(input, ports.routingMode ?? config.routingMode, ports.policy ?? planningPolicy(config, env.isReadonly));
+  // 执行沿用计划里捕获的策略快照；只有调用方显式给出新快照时才比较代际。
+  const policy = ports.policy ?? plan.policy;
+
+  const stale = stalePlanHint(plan, policy);
+  if (stale !== null) return hintOutcome(stale);
+
+  switch (plan.kind) {
+    case "hint":
+      return hintOutcome(plan.hint);
+    case "direct":
+      return await executeDirect(plan, client, env, ports);
+    case "legacy": {
+      if (judgePort === undefined) {
+        return hintOutcome(
+          hintFor(
+            "unresolved_intent",
+            "legacy 判定未装配：自然语言意图需要 judge 端口；显式 action 不需要它。",
+            '{"action":"recall","query":"<要查的问题>"}',
+          ),
+        );
+      }
+      return await executeLegacy(plan.input, config, client, judgePort, env, ports, plan.policy);
+    }
+  }
+}
+
+/** 计划生成后策略被换掉（配置换代/库消失）时，副作用之前先拒绝。 */
+function stalePlanHint(plan: ToolPlan, policy: ToolPlanningPolicy): HeuristicHint | null {
+  if (plan.generation !== policy.generation) {
+    return hintFor(
+      "policy_changed",
+      `计划是在配置代际 ${plan.generation} 下生成的，当前代际是 ${policy.generation}；旧审批不能复用到新策略上。`,
+      '{"action":"meta.status"}',
+    );
+  }
+  if (plan.kind === "direct" && plan.bank !== null) {
+    const alive = policy.banks.some((bank) => bank.id === plan.bank?.id && bank.bankId === plan.bank?.bankId);
+    if (!alive) {
+      return hintFor(
+        "policy_changed",
+        `计划目标库 ${plan.bank.id} 已不在当前策略里；请在当前配置下重新发起这次调用。`,
+        '{"action":"meta.banks"}',
+      );
+    }
+  }
+  return null;
+}
+
+// ─────────────────────────────────────────────────────────────
+// direct：显式动作与确定性自然语言
+// ─────────────────────────────────────────────────────────────
+
+async function executeDirect(
+  plan: DirectToolPlan,
+  client: HindsightHttpClient,
+  env: ExecutionEnv,
+  ports: ToolPorts,
+): Promise<ToolOutcome> {
+  // 效果门禁在副作用之前再确认一次：只读子代理、目标库可写性与 autoTarget 授权。
+  if (env.isReadonly && isWriteAction(plan.action)) {
+    return hintOutcome(
+      hintFor(
+        "readonly_subagent_guard",
+        `${plan.action} 是写操作，当前会话处于只读子代理环境。`,
+        "把结论与目标库交回 main 会话，由它发起这次写入。",
+      ),
+    );
+  }
+  if (plan.bank !== null) {
+    const gate = writeGate(plan.action, plan.bank, plan.explicitTarget, env.isReadonly);
+    if (gate !== null) return hintOutcome(gate);
+  }
+
+  if (plan.action === "recall") return await executeDirectRecall(plan, client, ports);
+
+  if (isAdapterAction(plan.action)) {
+    if (ports.dispatch === undefined) {
+      throw new Error(`动作 ${plan.action} 必须由适配层派发：请通过 ToolPorts.dispatch 注入资源视图。`);
+    }
+    const outcome = await ports.dispatch(plan);
+    return outcome.status === "ok" ? { status: "ok", actions: [outcome], failures: [] } : hintOutcome(outcome.hint);
+  }
+
+  const assembly = await assembleDirectSlots(plan.action, directSlotFields(plan.input), plan.bank, {
+    target: plan.target,
+    ...(ports.nameLookup === undefined ? {} : { nameLookup: ports.nameLookup }),
+    ...(ports.loadPayload === undefined ? {} : { payloadLoader: ports.loadPayload }),
+  });
+  if (assembly.status === "incomplete") {
+    const scenario = assembly.hintScenario ?? "unresolved_intent";
+    return hintOutcome(
+      hintFor(scenario, `${plan.action}：缺少 ${assembly.missing.join("、")}。${assembly.reason}`),
+    );
+  }
+
+  // 到这里 action 必然是引擎动作：read/meta 已经在上面的适配层分支派发。
+  if (!isEngineAction(plan.action)) throw new Error(`动作 ${plan.action} 没有对应的执行层分支`);
+  const outcome = await executeAction(plan.action, plan.bank?.bankId ?? "", assembly.params, client, {
+    resourceBank: plan.bank?.id,
+    queue: ports.queue,
+  });
+  return outcome.status === "ok" ? { status: "ok", actions: [outcome], failures: [] } : hintOutcome(outcome.hint);
+}
+
+async function executeDirectRecall(
+  plan: DirectToolPlan,
+  client: HindsightHttpClient,
+  ports: ToolPorts,
+): Promise<ToolOutcome> {
+  if (plan.policy.recallMode === "off") {
+    return hintOutcome(
+      hintFor("recall_disabled", "recallMode=off：工具召回与所有自动检索都已关闭；显式 reflect 仍可用。", '{"action":"reflect","target":"<bank>","query":"<问题>"}'),
+    );
+  }
+  const query = directSlotFields(plan.input).query?.trim() ?? "";
+  if (query.length === 0) {
+    return hintOutcome(
+      hintFor("unresolved_intent", "missing_query: 召回需要一个非空查询词。", '{"action":"recall","query":"<要查的问题>"}'),
+    );
+  }
+  if (plan.banks.length === 0) {
+    return hintOutcome(
+      hintFor("recall_disabled", "没有可召回的库：召回不会隐式启用被关闭的库。", "在配置里打开要召回的库的 recall.enabled。"),
+    );
+  }
+
+  if (ports.onRecall !== undefined) {
+    const outcome = await ports.onRecall(query, plan.banks, plan.explicitTarget);
+    return outcome.status === "ok" ? { status: "ok", actions: [outcome], failures: [] } : hintOutcome(outcome.hint);
+  }
+
+  // Standalone 调用没有协调器：保留旧的单库 HTTP recall，多库联邦请求明确拒绝。
+  if (plan.banks.length !== 1) {
+    return hintOutcome(
+      hintFor(
+        "ambiguous_target",
+        `召回匹配到 ${plan.banks.length} 个库（${plan.banks.map((bank) => bank.id).join(", ")}），但当前没有召回协调器；standalone 只能对单个库发 HTTP recall。`,
+        `{"action":"recall","target":"${plan.banks[0]?.id ?? "<bank>"}","query":"${query}"}`,
+      ),
+    );
+  }
+  const bank = plan.banks[0] as BankConfig;
+  const outcome = await executeAction(
+    "recall",
+    bank.bankId,
+    { query, maxTokens: bank.recall.maxTokens },
+    client,
+    { resourceBank: bank.id, queue: ports.queue },
+  );
+  return outcome.status === "ok" ? { status: "ok", actions: [outcome], failures: [] } : hintOutcome(outcome.hint);
+}
+
+// ─────────────────────────────────────────────────────────────
+// legacy：judge 判定 + 解构 + 槽位
+// ─────────────────────────────────────────────────────────────
+
+async function executeLegacy(
+  input: LegacyIntentInput,
+  config: HindsightConfig,
+  client: HindsightHttpClient,
+  judgePort: JudgePort,
+  env: ExecutionEnv,
+  ports: ToolPorts,
+  policy: ToolPlanningPolicy,
 ): Promise<ToolOutcome> {
   const gate = inputAsStep(input);
   const limits: JudgeLimits = { ambiguousConfidence: config.judgeAmbiguousConfidence };
   const cardinality = await decideCardinality(gate, config.banks, env, judgePort, ports.judgeOverrides, limits);
   const steps = cardinality.composite ? await decomposeInput(input, ports.decompose) : [gate];
+
+  // 显式授权只来自原始调用方的 target；分类器/解构器给出的 target 不构成 autoTarget 的显式同意。
+  const callerTarget = input.target ?? null;
+  const callerBank = callerTarget === null ? null : bankKeyOf(callerTarget, config.banks);
 
   const actions: ActionSuccess[] = [];
   const failures: StepFailure[] = [];
@@ -537,12 +746,12 @@ export async function executeToolInput(
 
     const decision = await decideAction(step, config.banks, env, judgePort, ports.judgeOverrides, limits);
     if (decision.status === "unresolved") {
-      fail(hint(decision.reason, `${label}：${describeUnresolved(decision.reason, config.banks)}`));
+      fail(hintFor(decision.reason, `${label}：${describeUnresolved(decision.reason, config.banks)}`));
       continue;
     }
     if (env.isReadonly && isWriteAction(decision.action)) {
       fail(
-        hint(
+        hintFor(
           "readonly_subagent_guard",
           `${label} 是写操作 ${decision.action}，当前会话处于只读子代理环境。`,
         ),
@@ -551,6 +760,19 @@ export async function executeToolInput(
     }
 
     const bank = decision.bank === null ? undefined : config.banks.find((candidate) => candidate.id === decision.bank);
+    if (decision.bank !== null && bank === undefined) {
+      fail(hintFor("ambiguous_bank", `${label}：判定的库 ${decision.bank} 不在当前配置里。`));
+      continue;
+    }
+    const explicitTarget = bank !== undefined && callerBank !== null && callerBank === bank.id;
+    if (bank !== undefined) {
+      const bankGate = writeGate(decision.action, bank, explicitTarget, env.isReadonly);
+      if (bankGate !== null) {
+        fail(bankGate);
+        continue;
+      }
+    }
+
     let assembly: SlotAssembly = await assembleSlots(
       decision.action,
       step,
@@ -565,15 +787,11 @@ export async function executeToolInput(
       if (operationId !== null) assembly = { status: "ready", params: { operationId } };
     }
     if (assembly.status === "incomplete") {
-      fail(hint("unresolved_intent", `${label}：缺少 ${assembly.missing.join("、")}。${assembly.reason}`));
+      fail(hintFor("unresolved_intent", `${label}：缺少 ${assembly.missing.join("、")}。${assembly.reason}`));
       continue;
     }
 
-    // nothing 没有目标库：bankId 为空串，执行层不会发出任何请求。
-    const outcome = await executeAction(decision.action, bank?.bankId ?? "", assembly.params, client, {
-      resourceBank: bank?.id,
-      queue: ports.queue,
-    });
+    const outcome = await runLegacyStep(decision.action, bank, assembly.params, client, ports, policy, explicitTarget);
     if (outcome.status === "hint") {
       fail(outcome.hint);
       continue;
@@ -597,6 +815,52 @@ export async function executeToolInput(
   return { status: "ok", actions, failures };
 }
 
+/**
+ * 一步 legacy 动作的执行。召回统一走 `onRecall`：判定出的一步只把被判定的库交出去，
+ * 与 direct 的联邦列表区分开。没有端口时保留旧的 HTTP recall。
+ */
+async function runLegacyStep(
+  action: EngineActionId,
+  bank: BankConfig | undefined,
+  params: ActionParams,
+  client: HindsightHttpClient,
+  ports: ToolPorts,
+  policy: ToolPlanningPolicy,
+  explicitTarget: boolean,
+): Promise<ActionOutcome> {
+  if (action === "recall") {
+    if (policy.recallMode === "off") {
+      return hinted("recall_disabled", "recallMode=off：判定出的召回也被关闭，不会改走任何其它引擎。");
+    }
+    const query = recallQueryOf(params);
+    if (query === null) return hinted("unresolved_intent", "召回缺少非空查询词。");
+    if (bank === undefined) return hinted("ambiguous_bank", "召回没有确定目标库。");
+    if (ports.onRecall !== undefined) return await ports.onRecall(query, [bank], explicitTarget);
+  }
+  return await executeAction(action, bank?.bankId ?? "", params, client, {
+    resourceBank: bank?.id,
+    queue: ports.queue,
+  });
+}
+
+function recallQueryOf(params: ActionParams): string | null {
+  if (typeof params !== "object" || params === null || !("query" in params)) return null;
+  const query: unknown = params.query;
+  return typeof query === "string" && query.trim().length > 0 ? query.trim() : null;
+}
+
+/** target 里的库短名：完整门牌取 `:bank` 段，裸短名原样比对配置。 */
+function bankKeyOf(target: string, banks: readonly BankConfig[]): string | null {
+  const trimmed = target.trim();
+  if (trimmed.length === 0) return null;
+  const key = matchPath(trimmed)?.bank ?? trimmed;
+  return banks.some((bank) => bank.id === key) ? key : null;
+}
+
+function hintOutcome(hint: HeuristicHint): ToolOutcome {
+  return { status: "hint", hint, completed: [] };
+}
+
 // ─────────────────────────────────────────────────────────────
 // 回执与提示
 // ─────────────────────────────────────────────────────────────
@@ -607,7 +871,7 @@ interface SuccessDetail {
   readonly content?: string | null;
 }
 
-function ok(action: ResolvedActionId, bank: string, detail: SuccessDetail = {}): ActionSuccess {
+function ok(action: ToolActionId, bank: string, detail: SuccessDetail = {}): ActionSuccess {
   return {
     status: "ok",
     action,
@@ -618,16 +882,8 @@ function ok(action: ResolvedActionId, bank: string, detail: SuccessDetail = {}):
   };
 }
 
-type HintScenario = "unresolved_intent" | "ambiguous_bank" | "not_found" | "readonly_subagent_guard" | "offline_queued";
-
-function hint(scenario: HintScenario, diagnosis: string): HeuristicHint {
-  const template = HINT_TEMPLATES.find((candidate) => candidate.scenario === scenario);
-  if (template === undefined) throw new Error(`HINT_TEMPLATES 没有 ${scenario}`);
-  return { scenario, diagnosis, suggestedAction: template.suggestedAction };
-}
-
 function hinted(scenario: HintScenario, diagnosis: string): ActionOutcome {
-  return { status: "hint", hint: hint(scenario, diagnosis) };
+  return { status: "hint", hint: hintFor(scenario, diagnosis) };
 }
 
 function describeUnresolved(reason: UnresolvedReason, banks: readonly BankConfig[]): string {

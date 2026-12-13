@@ -18,13 +18,13 @@ import {
   type TextEdit,
   type UiNode,
 } from "@oh-my-pi/pi-tui";
-import { CONFIG_KEYS } from "../../../ssot/spec.ts";
+import { CONFIG_KEYS, type PassiveTrigger } from "../../../ssot/spec.ts";
 import { buildPath } from "../../core/paths.ts";
 import type { QueuedRetry, QueueRunReport, QueueSnapshot } from "../../core/queue.ts";
 import type { HindsightConfig } from "../../core/types.ts";
 import {
-  getRuntime,
   loadConfig,
+  runtimeFor,
   saveProjectConfig,
   type HindsightPluginRuntime,
 } from "../runtime.ts";
@@ -51,17 +51,19 @@ export interface SheetHost {
   /** 按磁盘配置重建运行时；配置缺失、非法或 enabled=false 时返回 undefined。 */
   startRuntime(ctx: ExtensionContext): Promise<HindsightPluginRuntime | undefined>;
   /** 立刻重放本地重试队列；运行时未装配时返回 null。 */
-  drainRetryQueue(): Promise<QueueRunReport | null>;
+  drainRetryQueue(ctx: ExtensionContext): Promise<QueueRunReport | null>;
 }
 
 export type SheetTab = "config" | "queue";
 
-const FIELDS = ["baseUrl", "apiKeyEnvVar", "decomposerRole", "recallDebounceTurns", "recallBudget"] as const;
+const FIELDS = ["baseUrl", "apiKeyEnvVar", "recallModelRole", "recallEffort", "recallBudget"] as const;
 type FieldName = (typeof FIELDS)[number];
 
 /** 有输入框的字段；`recallBudget` 用三个按钮选，不是文本。 */
-const TEXT_FIELDS = ["baseUrl", "apiKeyEnvVar", "decomposerRole", "recallDebounceTurns"] as const;
+const TEXT_FIELDS = ["baseUrl", "apiKeyEnvVar", "recallModelRole", "recallEffort"] as const;
 type TextFieldName = (typeof TEXT_FIELDS)[number];
+
+const EFFORTS = ["lo", "med", "hi"] as const;
 
 const BUDGETS = ["low", "mid", "high"] as const;
 const BUDGET_LABELS: Readonly<Record<(typeof BUDGETS)[number], string>> = {
@@ -79,13 +81,13 @@ const FIELD_SPECS: Readonly<Record<FieldName, { readonly label: string; readonly
     label: "API key environment variable (apiKeyEnvVar)",
     hint: "The key is read only from this variable; plaintext never reaches the on-disk config",
   },
-  decomposerRole: {
-    label: "Intent decomposer role (decomposerRole)",
-    hint: "Lightweight role that splits long prose and code blocks into atomic steps at the entry point",
+  recallModelRole: {
+    label: "Recall subagent model role (recallModelRole)",
+    hint: "omp modelRoles name (default memory, falls back to smol then the parent), an exact provider/model-id, or inherit",
   },
-  recallDebounceTurns: {
-    label: "Autonomous recall debounce turns (recallDebounceTurns)",
-    hint: "How many turns recall may repeat on an unchanged focus before it is skipped; 0 disables debouncing",
+  recallEffort: {
+    label: "Recall subagent effort (recallEffort)",
+    hint: "Optional lo | med | hi; blank leaves the host's task effort settings in charge",
   },
   recallBudget: {
     label: "Recall budget (recallBudget)",
@@ -103,8 +105,8 @@ function initialTextFields(config: HindsightConfig | undefined): Record<TextFiel
   return {
     baseUrl: toLine(config?.baseUrl ?? defaultOf("baseUrl")),
     apiKeyEnvVar: toLine(config?.apiKeyEnvVar ?? defaultOf("apiKeyEnvVar")),
-    decomposerRole: toLine(config?.decomposerRole ?? defaultOf("decomposerRole")),
-    recallDebounceTurns: toLine(String(config?.recallDebounceTurns ?? defaultOf("recallDebounceTurns"))),
+    recallModelRole: toLine(config?.recallModelRole ?? defaultOf("recallModelRole")),
+    recallEffort: toLine(config?.recallEffort ?? ""),
   };
 }
 
@@ -150,6 +152,11 @@ export class HindsightSheet {
   readonly #active = signal<TextFieldName>("baseUrl");
   readonly #fields;
   readonly #budget;
+  readonly #routingMode = signal<string>(String(CONFIG_KEYS.routingMode?.default ?? "direct"));
+  readonly #recallMode = signal<string>(String(CONFIG_KEYS.recallMode?.default ?? "subagent"));
+  readonly #passiveTriggers = signal<readonly PassiveTrigger[]>([...(CONFIG_KEYS.passiveTriggers?.default ?? []) as readonly PassiveTrigger[]]);
+  readonly #passiveCadence = signal<string>(String(CONFIG_KEYS.passiveCadence?.default ?? "every-turn"));
+  readonly #retainNudge = signal<boolean>(CONFIG_KEYS.retainNudge?.default === true);
   readonly #queue = signal<QueueSnapshot | null>(null);
   readonly #saving = signal(false);
   readonly #draining = signal(false);
@@ -162,10 +169,15 @@ export class HindsightSheet {
     private readonly host: SheetHost,
     tab: SheetTab,
   ) {
-    const config = getRuntime()?.config;
+    const config = runtimeFor(this.ctx)?.config;
     this.#tab = signal<SheetTab>(tab);
     this.#fields = signal<Record<TextFieldName, LineValue>>(initialTextFields(config));
     this.#budget = signal<string>(config?.recallBudget ?? defaultOf("recallBudget"));
+    this.#routingMode.set(config?.routingMode ?? String(CONFIG_KEYS.routingMode?.default));
+    this.#recallMode.set(config?.recallMode ?? String(CONFIG_KEYS.recallMode?.default));
+    this.#passiveTriggers.set(config?.passiveTriggers ?? [...(CONFIG_KEYS.passiveTriggers?.default ?? []) as readonly PassiveTrigger[]]);
+    this.#passiveCadence.set(config?.passiveCadence ?? String(CONFIG_KEYS.passiveCadence?.default));
+    this.#retainNudge.set(config?.retainNudge ?? CONFIG_KEYS.retainNudge?.default === true);
     this.node = this.#buildNode();
     void this.#load();
   }
@@ -177,7 +189,7 @@ export class HindsightSheet {
   // ── 状态 ──────────────────────────────────────────────────
 
   async #load(): Promise<void> {
-    const runtime = getRuntime();
+    const runtime = runtimeFor(this.ctx);
     if (runtime === undefined) {
       try {
         const discovery = await loadConfig(this.ctx.cwd, this.ctx.agent.name);
@@ -193,10 +205,15 @@ export class HindsightSheet {
   #applyConfig(config: HindsightConfig): void {
     this.#fields.set(initialTextFields(config));
     this.#budget.set(config.recallBudget);
+    this.#routingMode.set(config.routingMode);
+    this.#recallMode.set(config.recallMode);
+    this.#passiveTriggers.set(config.passiveTriggers);
+    this.#passiveCadence.set(config.passiveCadence);
+    this.#retainNudge.set(config.retainNudge);
   }
 
   async #loadQueue(): Promise<void> {
-    const runtime = getRuntime();
+    const runtime = runtimeFor(this.ctx);
     if (runtime === undefined) {
       this.#queue.set(null);
       return;
@@ -238,13 +255,18 @@ export class HindsightSheet {
     if (apiKeyEnvVar.length === 0) {
       return this.#fail("API key environment variable must not be empty (name one even when the server checks no key).");
     }
-    const turns = Number(fields.recallDebounceTurns.text.trim());
-    if (!Number.isInteger(turns) || turns < 0) return this.#fail("Debounce turns must be a non-negative integer.");
+    const recallModelRole = fields.recallModelRole.text.trim();
+    if (recallModelRole.length === 0) {
+      return this.#fail("Recall model role must not be empty: use a role name, provider/model-id, or inherit.");
+    }
+    const recallEffort = fields.recallEffort.text.trim();
+    if (recallEffort.length > 0 && !(EFFORTS as readonly string[]).includes(recallEffort)) {
+      return this.#fail("Recall effort must be lo, med, hi, or blank.");
+    }
     const recallBudget = this.#budget.peek();
     if (!(BUDGETS as readonly string[]).includes(recallBudget)) {
       return this.#fail("Recall budget must be low, mid or high.");
     }
-    const decomposerRole = fields.decomposerRole.text.trim() || defaultOf("decomposerRole");
 
     this.#saving.set(true);
     this.#notice.set(undefined);
@@ -252,9 +274,14 @@ export class HindsightSheet {
       await saveProjectConfig(this.ctx.cwd, {
         baseUrl,
         apiKeyEnvVar,
-        decomposerRole,
-        recallDebounceTurns: turns,
+        recallModelRole,
+        ...(recallEffort.length === 0 ? {} : { recallEffort }),
         recallBudget,
+        routingMode: this.#routingMode(),
+        recallMode: this.#recallMode(),
+        passiveTriggers: this.#passiveTriggers(),
+        passiveCadence: this.#passiveCadence(),
+        retainNudge: this.#retainNudge(),
       });
       const runtime = await this.host.startRuntime(this.ctx);
       if (this.#disposed) return;
@@ -278,7 +305,7 @@ export class HindsightSheet {
     this.#draining.set(true);
     this.#notice.set(undefined);
     try {
-      const report = await this.host.drainRetryQueue();
+      const report = await this.host.drainRetryQueue(this.ctx);
       if (this.#disposed) return;
       this.#notice.set({
         text:
@@ -321,6 +348,28 @@ export class HindsightSheet {
     }
     if (act === "hindsight.sheet.tab.queue" || act === "hindsight.sheet.tab.config") {
       this.selectTab(act.endsWith(".queue") ? "queue" : "config");
+      return;
+    }
+    if (act.startsWith("hindsight.sheet.mode.routing.")) {
+      this.#routingMode.set(act.slice("hindsight.sheet.mode.routing.".length));
+      return;
+    }
+    if (act.startsWith("hindsight.sheet.mode.recall.")) {
+      this.#recallMode.set(act.slice("hindsight.sheet.mode.recall.".length));
+      return;
+    }
+    if (act.startsWith("hindsight.sheet.mode.cadence.")) {
+      this.#passiveCadence.set(act.slice("hindsight.sheet.mode.cadence.".length));
+      return;
+    }
+    if (act.startsWith("hindsight.sheet.trigger.")) {
+      const trigger = act.slice("hindsight.sheet.trigger.".length) as PassiveTrigger;
+      const enabled = this.#passiveTriggers();
+      this.#passiveTriggers.set(enabled.includes(trigger) ? enabled.filter((item) => item !== trigger) : [...enabled, trigger]);
+      return;
+    }
+    if (act === "hindsight.sheet.retain-nudge") {
+      this.#retainNudge.set(!this.#retainNudge());
       return;
     }
     if (act.startsWith("hindsight.sheet.budget.")) {
@@ -436,6 +485,7 @@ export class HindsightSheet {
       }
       children.push(() => (this.#active() === name ? this.#buildActiveField(name) : this.#buildFieldRow(name)));
     }
+    children.push(this.#buildModes());
     children.push(this.#buildPaths());
     children.push(
       actionBar([
@@ -525,9 +575,38 @@ export class HindsightSheet {
     );
   }
 
+  #buildModes(): UiNode<"col"> {
+    const choices = (values: readonly string[], prefix: string, active: () => string) => values.map((value) =>
+      actionButton(value, `${prefix}.${value}`, {
+        tone: () => active() === value ? "accent" : undefined,
+        onAction: () => this.handleAction(`${prefix}.${value}`),
+      }),
+    );
+    const triggers: PassiveTrigger[] = ["post-compaction", "context", "turn-end"];
+    return el("col", {
+      gap: "sm",
+      role: `${SHEET_ROLE}.modes`,
+      children: [
+        textNode([span("Active modes", "strong")], { truncate: "end" }),
+        el("row", { gap: "sm", children: [textNode([span("Routing: ", "muted")]), ...choices(["direct", "hybrid", "judge"], "hindsight.sheet.mode.routing", this.#routingMode)] }),
+        el("row", { gap: "sm", children: [textNode([span("Recall: ", "muted")]), ...choices(["subagent", "programmatic", "judge", "off"], "hindsight.sheet.mode.recall", this.#recallMode)] }),
+        el("row", { gap: "sm", children: [textNode([span("Passive: ", "muted")]), ...triggers.map((trigger) => actionButton(trigger, `hindsight.sheet.trigger.${trigger}`, {
+          tone: () => this.#passiveTriggers().includes(trigger) ? "accent" : undefined,
+          onAction: () => this.handleAction(`hindsight.sheet.trigger.${trigger}`),
+        }))] }),
+        el("row", { gap: "sm", children: [textNode([span("Cadence: ", "muted")]), ...choices(["every-turn", "every-n-turns"], "hindsight.sheet.mode.cadence", this.#passiveCadence)] }),
+        actionButton("Retain nudge", "hindsight.sheet.retain-nudge", {
+          tone: () => this.#retainNudge() ? "accent" : undefined,
+          onAction: () => this.handleAction("hindsight.sheet.retain-nudge"),
+        }),
+        textNode([span("Empty passive set means explicit recall only. Saving atomically patches the project config.", "dim")], { wrap: "word" }),
+      ],
+    }, "modes");
+  }
+
   /** 只读门牌：让用户知道这些配置与队列在资源树里对应哪几条路径。 */
   #buildPaths(): UiNode<"text"> {
-    const runtime = getRuntime();
+    const runtime = runtimeFor(this.ctx);
     const paths = ["hindsight://"];
     if (runtime !== undefined) {
       for (const bank of runtime.config.banks) paths.push(`hindsight://${bank.id}/stats`);
@@ -538,7 +617,7 @@ export class HindsightSheet {
   }
 
   #buildQueue(): UiNode<"col"> {
-    const runtime = getRuntime();
+    const runtime = runtimeFor(this.ctx);
     return el(
       "col",
       {
@@ -563,7 +642,7 @@ export class HindsightSheet {
                   icon: "refresh",
                   busy: () => this.#draining(),
                   disabled: () =>
-                    getRuntime() === undefined ? "Runtime not loaded" : this.#draining() ? "Resending" : undefined,
+                    runtimeFor(this.ctx) === undefined ? "Runtime not loaded" : this.#draining() ? "Resending" : undefined,
                   onAction: () => void this.#drain(),
                 },
               ),

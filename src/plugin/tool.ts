@@ -1,199 +1,676 @@
 /**
  * `hindsight` 单工具：omp 宿主边界的入口。
  *
- * 工具本身不做任何判定：intent 交给 omp 的 judge 角色逐题判决，长意图交给
- * `decomposerRole` 解构，动作执行全部落在 core 的 `executeToolInput`。这里只负责
- * 三件宿主专属的事：把 omp 的模型能力接成 core 的端口、按 `ctx.agent.kind` 做子代理
- * 只读守卫、把回执渲染成模型能直接抄下一步的文本。
+ * 工具只做三件宿主专属的事：
+ * 1. 把 13 字段的 wire 输入解码成 `HindsightToolInput`，再用同一份纯规划器给出保守审批；
+ * 2. 把调用方作用域的运行时接成 core 的执行端口（`read`/`meta.*` 派发、召回委派）；
+ * 3. 把回执渲染成模型能直接照抄下一步的文本。
+ *
+ * 默认路径不解析 judge、不调用解构模型、不读 judge 提示词：只有计划真的是 `legacy`
+ * （`routingMode:"judge"` 或 `hybrid` 下落）时才动态装载 `legacy-judge.ts`。
  */
 
-import { type ExtensionAPI, type ExtensionContext, z } from "@oh-my-pi/pi-coding-agent";
-import { roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
-import { resolveRoleChain } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { journalJudgmentUsage, resolveJudge } from "@oh-my-pi/pi-coding-agent/judgment";
-import { completeSimple, type JudgmentState, type Questions } from "@oh-my-pi/pi-ai";
-import { TOOL_PARAMETERS } from "../../ssot/spec.ts";
+import { type CustomMessagePayload, type ExtensionAPI, type ExtensionContext, z } from "@oh-my-pi/pi-coding-agent";
+import type { ResolveContext } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import {
+  TOOL_ACTIONS,
+  TOOL_PARAMETERS,
+  type MetaActionId,
+  type RoutingMode,
+  type ToolActionId,
+} from "../../ssot/spec.ts";
 import type { HindsightHttpClient } from "../core/client.ts";
-import type { DecomposedStep, DecomposerPort } from "../core/decomposer.ts";
+import {
+  approvalForPlan,
+  hintFor,
+  isWriteAction,
+  planToolInput,
+  planningPolicy,
+  type DirectToolPlan,
+  type ToolPlan,
+  type ToolPlanningPolicy,
+} from "../core/direct.ts";
 import { isRecord } from "../core/guards.ts";
-import { isWriteAction, type ExecutionEnv, type JudgeAnswer, type JudgePort } from "../core/judge.ts";
-import { executeToolInput, type ToolOutcome } from "../core/ops.ts";
-import { matchPath } from "../core/paths.ts";
+import type { ExecutionEnv, JudgePort } from "../core/judge.ts";
+import { executeToolInput, type ToolOutcome, type ToolPorts } from "../core/ops.ts";
 import { getBuiltinPromptPack, type PromptPack } from "../core/prompt-pack.ts";
 import type { NameLookupPort } from "../core/slots.ts";
-import type { HindsightConfig, HindsightToolInput, Receipt } from "../core/types.ts";
-import { describeDiscovery, getRuntime, loadConfig } from "./runtime.ts";
+import type {
+  ActionOutcome,
+  BankConfig,
+  DelegatedRecallReceipt,
+  HindsightConfig,
+  HindsightToolInput,
+  InternalPath,
+  LegacyIntentInput,
+  RecallDiagnosticReceipt,
+  RecallFact,
+  RecallMode,
+  RecallReceipt,
+  Receipt,
+} from "../core/types.ts";
+import type { RecallDispatch, RecallService } from "./recall-service.ts";
+import { describeDiscovery, getRuntime, loadConfig, runtimeFor, type HindsightPluginRuntime } from "./runtime.ts";
+import { readHindsightResource } from "./url.ts";
+
+// ─────────────────────────────────────────────────────────────
+// 注册作用域
+//   宿主对每个会话（含子代理）各跑一次扩展工厂，因此工具文案与最近一次策略快照
+//   都挂在各自的 `pi` 绑定上，不用模块级单例互相覆盖。
+// ─────────────────────────────────────────────────────────────
+
+interface ToolSnapshot {
+  readonly policy: ToolPlanningPolicy;
+  readonly mode: RoutingMode;
+}
+
+interface ApprovalRecord {
+  readonly key: string;
+  readonly generation: string;
+}
+
+interface ToolBinding {
+  readonly pi: ExtensionAPI;
+  readonly recall: RecallService | undefined;
+  description: string;
+  /** 最近一次通过本绑定真正执行的调用方策略；审批回调拿不到会话，只能用它做保守分类。 */
+  snapshot?: ToolSnapshot;
+  /** 审批阶段算出的计划代际：执行时若已换代，先返回 policy_changed。 */
+  approved?: ApprovalRecord;
+}
+
+const bindings = new WeakMap<ExtensionAPI, ToolBinding>();
+/** `applyPromptPack(pack)` 的过渡调用点没有 `pi`，落到最近注册的绑定上。 */
+let latest: ToolBinding | undefined;
+
+// ─────────────────────────────────────────────────────────────
+// provider schema：有限 13 字段，动作适用性由 TOOL_ACTIONS 管
+// ─────────────────────────────────────────────────────────────
+
+const ACTION_IDS = Object.keys(TOOL_ACTIONS) as [ToolActionId, ...ToolActionId[]];
+
+const describeParam = (name: keyof typeof TOOL_PARAMETERS): string =>
+  TOOL_PARAMETERS[name]?.description ?? String(name);
+
+const PARAMETERS = z
+  .object({
+    action: z.enum(ACTION_IDS).optional().describe(describeParam("action")),
+    intent: z.string().min(1).optional().describe(describeParam("intent")),
+    target: z.string().optional().describe(describeParam("target")),
+    content: z.string().optional().describe(describeParam("content")),
+    file: z.string().optional().describe(describeParam("file")),
+    query: z.string().min(1).optional().describe(describeParam("query")),
+    id: z.string().optional().describe(describeParam("id")),
+    lookupName: z.string().optional().describe(describeParam("lookupName")),
+    name: z.string().optional().describe(describeParam("name")),
+    sourceQuery: z.string().optional().describe(describeParam("sourceQuery")),
+    parentId: z.string().nullable().optional().describe(describeParam("parentId")),
+    tags: z.array(z.string()).optional().describe(describeParam("tags")),
+    refresh: z.boolean().optional().describe(describeParam("refresh")),
+  })
+  .strict()
+  .refine(
+    (value) => value.action !== undefined || (value.intent ?? "").trim().length > 0,
+    "provide an action or a nonblank intent",
+  );
+
+const LEGACY_KEYS = new Set<string>(["intent", "content", "file", "target"]);
+
+/**
+ * wire → typed 输入。action 分支优先；未知 action 由 provider schema 拒绝，绝不回落 intent。
+ * legacy 分支只接受 intent/content/file/target，其余已知字段都属于显式动作。
+ */
+function decodeHindsightInput(raw: unknown): HindsightToolInput | null {
+  const parsed = PARAMETERS.safeParse(raw);
+  if (!parsed.success) return null;
+  const data = parsed.data;
+
+  if (data.action !== undefined) return data as unknown as HindsightToolInput;
+
+  const intent = data.intent ?? "";
+  if (intent.trim().length === 0) return null;
+  for (const key of Object.keys(data)) if (!LEGACY_KEYS.has(key)) return null;
+
+  const legacy: LegacyIntentInput = {
+    intent,
+    ...(data.content === undefined ? {} : { content: data.content }),
+    ...(data.file === undefined ? {} : { file: data.file }),
+    ...(data.target === undefined ? {} : { target: data.target }),
+  };
+  return legacy;
+}
+
+function inputKey(input: HindsightToolInput): string {
+  return JSON.stringify(input);
+}
+
+// ─────────────────────────────────────────────────────────────
+// 审批：同步、纯、保守
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 没有调用方策略快照时只能按动作 effect 保守分类：写与召回（可能外派原生任务）exec，
+ * 其余确定性读 read。真正执行仍用调用方自己的运行时重新规划。
+ */
+function conservativeTier(input: HindsightToolInput): "read" | "exec" {
+  if (!("action" in input) || typeof input.action !== "string") return "exec";
+  const spec = TOOL_ACTIONS[input.action as ToolActionId];
+  if (spec === undefined) return "exec";
+  if (spec.effect === "write") return "exec";
+  if (input.action === "recall") return "exec";
+  return "read";
+}
+
+function activeSnapshot(): ToolSnapshot | undefined {
+  const runtime = getRuntime();
+  if (runtime === undefined) return undefined;
+  return {
+    policy: planningPolicy(runtime.config, runtime.readOnly, runtime.generation),
+    mode: runtime.config.routingMode,
+  };
+}
+
+function approveForBinding(binding: ToolBinding, raw: unknown): "read" | "exec" {
+  const input = decodeHindsightInput(raw);
+  if (input === null) return "exec";
+
+  const snapshot = binding.snapshot ?? activeSnapshot();
+  if (snapshot === undefined) {
+    binding.approved = undefined;
+    return conservativeTier(input);
+  }
+
+  try {
+    const plan = planToolInput(input, snapshot.mode, snapshot.policy);
+    binding.approved = { key: inputKey(input), generation: snapshot.policy.generation };
+    return approvalForPlan(plan);
+  } catch {
+    binding.approved = undefined;
+    return "exec";
+  }
+}
 
 // ─────────────────────────────────────────────────────────────
 // 工具注册
 // ─────────────────────────────────────────────────────────────
 
-/** 参数说明只从 SSOT 取，避免工具描述与 `TOOL_PARAMETERS` 各写一份。 */
-const descriptionOf = (name: "intent" | "content" | "file" | "target"): string =>
-  TOOL_PARAMETERS[name]?.description ?? name;
+function toolDefinition(binding: ToolBinding) {
+  return {
+    name: "hindsight",
+    label: "Hindsight",
+    description: binding.description,
+    parameters: PARAMETERS,
+    approval: (raw: unknown): "read" | "exec" => approveForBinding(binding, raw),
+    strict: true,
+    loadMode: "essential" as const,
+    execute: async (
+      _toolCallId: string,
+      raw: unknown,
+      signal: AbortSignal | undefined,
+      _onUpdate: unknown,
+      ctx: ExtensionContext,
+    ) => {
+      const runtime = runtimeFor(ctx);
+      if (runtime === undefined) {
+        return reply(describeDiscovery(await loadConfig(ctx.cwd, ctx.agent.name), ctx.cwd), null);
+      }
 
-const PARAMETERS = z.object({
-  intent: z.string().min(1).describe(descriptionOf("intent")),
-  content: z.string().optional().describe(descriptionOf("content")),
-  file: z.string().optional().describe(descriptionOf("file")),
-  target: z.string().optional().describe(descriptionOf("target")),
-});
+      const input = decodeHindsightInput(raw);
+      if (input === null) {
+        return reply(
+          "Invalid arguments: provide `action` with its slots, or a nonblank `intent` with only content/file/target.",
+          null,
+        );
+      }
+
+      const snapshot: ToolSnapshot = {
+        policy: planningPolicy(runtime.config, runtime.readOnly, runtime.generation),
+        mode: runtime.config.routingMode,
+      };
+      binding.snapshot = snapshot;
+
+      const approved = binding.approved;
+      binding.approved = undefined;
+      if (approved !== undefined && approved.key === inputKey(input) && approved.generation !== snapshot.policy.generation) {
+        const stale: ToolOutcome = {
+          status: "hint",
+          hint: hintFor(
+            "policy_changed",
+            `这次调用是在配置代际 ${approved.generation} 下通过审批的，当前代际是 ${snapshot.policy.generation}；旧审批不能复用到新策略上。`,
+            '{"action":"meta.status"}',
+          ),
+          completed: [],
+        };
+        recordOutcome(binding.pi, runtime, stale, ctx);
+        return reply(renderOutcome(stale), stale);
+      }
+
+      const plan = planToolInput(input, snapshot.mode, snapshot.policy);
+      const env: ExecutionEnv = { role: ctx.agent.name ?? null, isReadonly: ctx.agent.kind === "sub" };
+
+      // 只读子代理 + legacy 载荷：在装载任何 legacy 宿主能力之前就拒绝。
+      if (plan.kind === "legacy" && env.isReadonly && (plan.input.content !== undefined || plan.input.file !== undefined)) {
+        const guard = readonlyGuard();
+        recordOutcome(binding.pi, runtime, guard, ctx);
+        return reply(renderOutcome(guard), guard);
+      }
+
+      type MutablePorts = { -readonly [K in keyof ToolPorts]: ToolPorts[K] };
+      const ports: MutablePorts = {
+        nameLookup: createNameLookupPort(runtime.client),
+        queue: runtime.queue,
+        judgeOverrides: runtime.promptPack.judge,
+        policy: snapshot.policy,
+        routingMode: snapshot.mode,
+        plan,
+        dispatch: (direct: DirectToolPlan) => dispatchAdapter(direct, ctx),
+        ...(binding.recall === undefined
+          ? {}
+          : {
+              onRecall: (query: string, banks: readonly BankConfig[], explicitTarget: boolean) =>
+                dispatchRecall(binding.recall!, ctx, runtime, query, banks, explicitTarget, signal),
+            }),
+      };
+
+      let judgePort: JudgePort | undefined;
+      if (plan.kind === "legacy") {
+        const loaded = await loadLegacyPorts(binding.pi, ctx, runtime.config, runtime.promptPack);
+        if (loaded.kind === "hint") {
+          recordOutcome(binding.pi, runtime, loaded.outcome, ctx);
+          return reply(renderOutcome(loaded.outcome), loaded.outcome);
+        }
+        judgePort = loaded.judge;
+        ports.decompose = loaded.decompose;
+      }
+
+      let outcome: ToolOutcome;
+      try {
+        outcome = await executeToolInput(input, runtime.config, runtime.client, judgePort, env, ports);
+      } catch (error) {
+        // legacy 通道依赖宿主模型能力，任何未预料的失败都要收敛成可照抄的提示。
+        if (plan.kind !== "legacy") throw error;
+        outcome = {
+          status: "hint",
+          hint: hintFor(
+            "unresolved_intent",
+            `legacy 判定失败：${messageOf(error)}`,
+            '改用显式 action（例如 {"action":"recall","query":"<问题>"}），它不依赖 judge。',
+          ),
+          completed: [],
+        };
+      }
+      recordOutcome(binding.pi, runtime, outcome, ctx);
+      return reply(renderOutcome(outcome), outcome);
+    },
+  };
+}
+
+function registerBinding(binding: ToolBinding): void {
+  binding.pi.registerTool(toolDefinition(binding));
+}
+
+export function registerHindsightTool(pi: ExtensionAPI, recall?: RecallService): void {
+  const binding: ToolBinding = {
+    pi,
+    recall,
+    description: getBuiltinPromptPack().guidance.toolDescription,
+  };
+  bindings.set(pi, binding);
+  latest = binding;
+  registerBinding(binding);
+}
+
+/**
+ * 会话装配读到生效提示词包后切换工具描述：文案来自提示词包。传 `pi` 时只更新那一个
+ * 注册；过渡调用点没传 `pi`，落到最近注册的绑定。描述没变就不重复注册。
+ */
+export function applyPromptPack(pack: PromptPack, pi?: ExtensionAPI): void {
+  const binding = pi === undefined ? latest : bindings.get(pi);
+  if (binding === undefined || binding.description === pack.guidance.toolDescription) return;
+  binding.description = pack.guidance.toolDescription;
+  registerBinding(binding);
+}
 
 // ─────────────────────────────────────────────────────────────
-// 随手记提醒
-//   写库必须由模型发起：插件不替会话自动 retain。能做的只有把时机提示到模型眼前——
-//   模型刚写 session note 时，说明它此刻正在整理可复用结论，这正是 retain 的时机。
-//   一次会话只提醒一次：反复提醒会退化成背景噪声，模型学会忽略它。
+// legacy 装载：只有计划真的是 legacy 才会走到这里
+// ─────────────────────────────────────────────────────────────
+
+type LegacyLoad =
+  | { readonly kind: "ready"; readonly judge: JudgePort; readonly decompose: ToolPorts["decompose"] }
+  | { readonly kind: "hint"; readonly outcome: ToolOutcome };
+
+async function loadLegacyPorts(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  config: HindsightConfig,
+  pack: PromptPack,
+): Promise<LegacyLoad> {
+  try {
+    // 静态 import 会让默认路径顺带求值 judge/completeSimple 宿主绑定；legacy 是运行时
+    // 才决定要不要走的通道，只能动态装载。
+    const legacy = await import("./legacy-judge.ts");
+    const loaded = await legacy.loadLegacyPorts({ pi, ctx, config, pack });
+    if (loaded.status === "unavailable") {
+      return { kind: "hint", outcome: { status: "hint", hint: loaded.hint, completed: [] } };
+    }
+    return { kind: "ready", judge: loaded.judge, decompose: loaded.decompose };
+  } catch (error) {
+    return {
+      kind: "hint",
+      outcome: {
+        status: "hint",
+        hint: hintFor(
+          "unresolved_intent",
+          `legacy 路由不可用：${messageOf(error)}`,
+          '改用显式 action（例如 {"action":"recall","query":"<问题>"}），它不依赖 judge。',
+        ),
+        completed: [],
+      },
+    };
+  }
+}
+
+/** 过渡兼容：Wave 3 生命周期仍从这里取判定端口；模块求值推迟到第一次真正判定。 */
+export type JudgeHost = Pick<ExtensionContext, "cwd" | "modelRegistry" | "model" | "sessionManager">;
+
+export function createJudgePort(ctx: JudgeHost): JudgePort {
+  return async (state, questions) => {
+    const legacy = await import("./legacy-judge.ts");
+    return legacy.createLegacyJudgePort(ctx)(state, questions);
+  };
+}
+
+// ─────────────────────────────────────────────────────────────
+// 适配层派发：read 与 meta.*（零 SystemOne、零 HTTP 判定）
+// ─────────────────────────────────────────────────────────────
+
+const META_ADDRESS: Readonly<Record<MetaActionId, string>> = {
+  "meta.status": "hindsight://plugin/status.json",
+  "meta.config": "hindsight://plugin/config",
+  "meta.banks": "hindsight://",
+  "meta.queue": "hindsight://queue",
+  "meta.help": "hindsight://plugin/operations",
+};
+
+async function dispatchAdapter(plan: DirectToolPlan, ctx: ExtensionContext): Promise<ActionOutcome> {
+  if (plan.action === "meta.help") return helpOutcome();
+
+  const address = plan.action === "read" ? (plan.target ?? undefined) : META_ADDRESS[plan.action as MetaActionId];
+  if (address === undefined) {
+    return {
+      status: "hint",
+      hint: hintFor("unresolved_intent", `动作 ${plan.action} 没有适配层派发目标。`),
+    };
+  }
+
+  try {
+    const resource = await readHindsightResource(address, ctx as unknown as ResolveContext);
+    const path = resource.url.startsWith("hindsight://") ? (resource.url as InternalPath) : undefined;
+    return {
+      status: "ok",
+      action: plan.action,
+      bank: plan.bank?.id ?? "",
+      paths: path === undefined ? [] : [path],
+      receipt: null,
+      content: resource.content,
+    };
+  } catch (error) {
+    return {
+      status: "hint",
+      hint: hintFor("not_found", `读取 ${address} 失败：${messageOf(error)}`, `read ${address}`),
+    };
+  }
+}
+
+function helpOutcome(): ActionOutcome {
+  return { status: "ok", action: "meta.help", bank: "", paths: [], receipt: null, content: renderUsageGuide() };
+}
+
+/** 用法指引只从 SSOT 生成，避免动作/字段说明各写一份。 */
+function renderUsageGuide(): string {
+  const actions = Object.entries(TOOL_ACTIONS).map(([id, spec]) => `- \`${id}\` — ${spec.summary}`);
+  const fields = Object.entries(TOOL_PARAMETERS).map(
+    ([name, spec]) => `- \`${name}\` (${spec.type}${spec.required ? ", required" : ""}) — ${spec.description}`,
+  );
+  return [
+    "# Hindsight",
+    "",
+    "One tool, typed actions. Supply `action` with its slots; `intent` is the optional natural-language",
+    "form (legacy parsing, `routingMode: hybrid|judge`). Known keys not applicable to the chosen action",
+    "are rejected instead of guessed.",
+    "",
+    "## Actions",
+    ...actions,
+    "",
+    "## Fields",
+    ...fields,
+    "",
+    "## Recall",
+    "Explicit `recall` forks a native omp subagent from the current conversation when `recallMode: subagent`; the receipt",
+    "carries `agent://<agentId>` and `proc://<jobId>`. Keep doing non-blocked work immediately; call `wait`",
+    "only if the memory answer blocks you. Steer anytime with",
+    '`write({path:"agent://<agentId>",content:"<follow-up>"})`; its native result returns the evidence.',
+    "`programmatic`/`judge` return inline facts and canonical links instead.",
+    "",
+    "## Explore",
+    "`read hindsight://` (banks), `read hindsight://<bank>` (routes), `read hindsight://plugin/config`,",
+    "`read hindsight://plugin/status.json`, `read hindsight://plugin/operations`.",
+  ].join("\n");
+}
+
+// ─────────────────────────────────────────────────────────────
+// 召回委派：RecallDispatch → core 回执
+// ─────────────────────────────────────────────────────────────
+
+function leafIdOf(ctx: ExtensionContext): string | null {
+  try {
+    return ctx.sessionManager.getLeafId();
+  } catch {
+    return null;
+  }
+}
+
+async function dispatchRecall(
+  recall: RecallService,
+  ctx: ExtensionContext,
+  runtime: HindsightPluginRuntime,
+  query: string,
+  banks: readonly BankConfig[],
+  _explicitTarget: boolean,
+  signal: AbortSignal | undefined,
+): Promise<ActionOutcome> {
+  const dispatch = await recall.request(ctx, runtime, {
+    trigger: "explicit",
+    query,
+    banks,
+    anchorId: leafIdOf(ctx),
+    ...(signal === undefined ? {} : { signal }),
+  });
+  return mapRecallDispatch(dispatch, banks, runtime.config.recallMode);
+}
+
+function mapRecallDispatch(
+  dispatch: RecallDispatch,
+  banks: readonly BankConfig[],
+  mode: RecallMode,
+): ActionOutcome {
+  const bank = banks.length === 1 ? banks[0]!.id : "";
+
+  switch (dispatch.kind) {
+    case "agent": {
+      const receipt: DelegatedRecallReceipt = {
+        kind: "delegated_recall",
+        requestId: dispatch.requestId,
+        agentId: dispatch.agentId,
+        ...(dispatch.jobId === undefined ? {} : { jobId: dispatch.jobId }),
+        disposition: dispatch.disposition,
+      };
+      return {
+        status: "ok",
+        action: "recall",
+        bank,
+        paths: [],
+        receipt,
+        content: delegationText(dispatch),
+      };
+    }
+
+    case "inline": {
+      const receipt = inlineReceipt(dispatch, bank);
+      return {
+        status: "ok",
+        action: "recall",
+        bank,
+        paths: [...receipt.facts.map((fact) => fact.path), ...receipt.chunkPaths],
+        receipt,
+        content: inlineContent(dispatch.message),
+      };
+    }
+
+    case "skipped":
+    case "error": {
+      return {
+        status: "ok",
+        action: "recall",
+        bank,
+        paths: [],
+        receipt: diagnosticReceipt(dispatch, mode),
+        content: diagnosticText(dispatch),
+      };
+    }
+  }
+}
+
+function delegationText(dispatch: Extract<RecallDispatch, { kind: "agent" }>): string {
+  const job = dispatch.jobId === undefined ? "" : ` (job \`proc://${dispatch.jobId}\`)`;
+  return [
+    `Recall subagent started from the current conversation: \`agent://${dispatch.agentId}\`${job} · request \`${dispatch.requestId}\`.`,
+    "It searches Hindsight read-only and returns evidence links as its native task result.",
+    "Keep doing non-blocked work immediately; call `wait` only if the memory answer blocks you.",
+    `Steer it anytime with \`write({path:"agent://${dispatch.agentId}",content:"<follow-up>"})\` instead of re-querying.`,
+  ].join("\n");
+}
+
+function inlineContent(message: CustomMessagePayload | undefined): string | null {
+  if (message === undefined) return null;
+  if (typeof message === "string") return message;
+  return typeof message.content === "string" ? message.content : null;
+}
+
+function inlineDetails(message: CustomMessagePayload | undefined): unknown {
+  return message === undefined || typeof message === "string" ? undefined : message.details;
+}
+
+function inlineReceipt(
+  dispatch: Extract<RecallDispatch, { kind: "inline" }>,
+  bank: string,
+): RecallReceipt {
+  const details = inlineDetails(dispatch.message);
+  const rawFacts = isRecord(details) && Array.isArray(details.facts) ? details.facts : [];
+  const facts: RecallFact[] = [];
+  const chunkPaths: InternalPath[] = [];
+  for (const entry of rawFacts) {
+    if (!isRecord(entry)) continue;
+    const id = typeof entry.id === "string" ? entry.id : "";
+    const path = typeof entry.path === "string" && entry.path.startsWith("hindsight://") ? entry.path : "";
+    if (id.length === 0 || path.length === 0) continue;
+    facts.push({
+      id,
+      text: typeof entry.text === "string" ? entry.text : "",
+      type: typeof entry.type === "string" ? entry.type : null,
+      path: path as InternalPath,
+    });
+    if (typeof entry.chunkPath === "string" && entry.chunkPath.startsWith("hindsight://")) {
+      chunkPaths.push(entry.chunkPath as InternalPath);
+    }
+  }
+  return {
+    kind: "recall",
+    bank,
+    matchCount: facts.length,
+    facts,
+    chunkPaths,
+    reached: dispatch.reached,
+    failed: dispatch.failed,
+    engine: dispatch.engine,
+    ...(dispatch.reason === undefined || dispatch.reason.length === 0 ? {} : { reason: dispatch.reason }),
+  };
+}
+
+function diagnosticReceipt(
+  dispatch: Extract<RecallDispatch, { kind: "skipped" | "error" }>,
+  mode: RecallMode,
+): RecallDiagnosticReceipt {
+  const kind: RecallDiagnosticReceipt["kind"] =
+    dispatch.kind === "error"
+      ? "recall_unavailable"
+      : dispatch.code === "recall_disabled"
+        ? "recall_disabled"
+        : "recall_dispatch";
+  return {
+    kind,
+    code: dispatch.code,
+    reason: dispatch.reason,
+    engine: mode,
+    trigger: "explicit",
+    ...(dispatch.kind === "error" ? { fallback: "diagnostic" as const } : {}),
+  };
+}
+
+function diagnosticText(dispatch: Extract<RecallDispatch, { kind: "skipped" | "error" }>): string {
+  const repair =
+    dispatch.code === "recall_disabled"
+      ? "Enable recall in config or use an explicit `reflect` action."
+      : dispatch.code === "recursion_guard"
+        ? "Return evidence to the owning main session instead."
+        : "Inspect `hindsight://plugin/status.json` or retry with a narrower target.";
+  const lead =
+    dispatch.kind === "skipped"
+      ? `Recall skipped (${dispatch.code}): ${dispatch.reason}.`
+      : `Recall failed (${dispatch.code}): ${dispatch.reason}.`;
+  return `${lead} ${repair}`;
+}
+
+// ─────────────────────────────────────────────────────────────
+// 随手记提醒：严格 opt-in（retainNudge === true），每会话一次
 // ─────────────────────────────────────────────────────────────
 
 const RETAIN_NUDGE_TYPE = "hindsight.retain-nudge";
-
-let retainNudgeSent = false;
 
 /** 有可写落点才提醒：全部库只读或 retain.mode=off 时，提醒只会把模型引向必被拒绝的调用。 */
 function canRetainAnywhere(config: HindsightConfig): boolean {
   return config.banks.some((bank) => bank.access === "read-write" && bank.retain.mode !== "off");
 }
 
-let toolHost: ExtensionAPI | undefined;
-let activeToolDescription: string | undefined;
-
-const USAGE_INQUIRY_PATTERN = /(?:怎么用|调用格式|如何使用|使用方法|使用说明|怎样调用|调用规范|how to use|usage|calling format|how do i use)/i;
-
-function renderUsageGuide(): string {
-  return [
-    "# Hindsight 工具使用与调用指引",
-    "",
-    "Hindsight 是持久记忆与知识库工具，遵循 **单意图驱动** 架构。四输入参数：",
-    "",
-    "- `intent`（必填）：一句话简要说明操作意图（如「检索 SDANet 的消融实验结果」或「刷新 vault 的知识页」）。",
-    "- `content`（可选）：大段文本正文（仅用于显式写入/保存）。",
-    "- `file`（可选）：本地文件相对路径指针（直接由插件读取入库，如 `test/raw/sdanet.md`）。",
-    "- `target`（可选）：明确目标 Bank 或门牌（如 `hindsight://vault`）。",
-    "",
-    "## 常见意图样例",
-    "",
-    "1. **学术问答与事实检索**：",
-    "   `hindsight(intent=\"检索 SDANet 在 Pavia 数据集上的 PSNR 读数\", target=\"hindsight://vault\")`",
-    "2. **文献/笔记/判断卡入库**：",
-    "   `hindsight(intent=\"将这篇论文写入 vault\", file=\"test/raw/sdanet.md\", target=\"hindsight://vault\")`",
-    "3. **创建或刷新知识页**：",
-    "   `hindsight(intent=\"刷新 vault 的知识页 kp-1f593980...\", target=\"hindsight://vault\")`",
-    "4. **创建或刷新心智模型**：",
-    "   `hindsight(intent=\"刷新 vault 的心智模型 mm-fcbedc90...\", target=\"hindsight://vault\")`",
-    "",
-    "## 静态信息与资源门牌（直读，无需调工具）",
-    "",
-    "- 插件配置：`read hindsight://plugin/config`",
-    "- 库与资源列表：`read hindsight://` 或 `read hindsight://vault`",
-    "- 全局附件列表：`read hindsight://vault/attachments`",
-    "- 事实检索快捷通道：`read hindsight://vault/facts/<关键词>`",
-  ].join("\n");
-}
-
-function registerTool(pi: ExtensionAPI, description: string): void {
-  toolHost = pi;
-  activeToolDescription = description;
-  pi.registerTool({
-    name: "hindsight",
-    label: "Hindsight",
-    description,
-    parameters: PARAMETERS,
-    approval: "read",
-    strict: true,
-    loadMode: "essential",
-    execute: async (_toolCallId, raw, _signal, _onUpdate, ctx) => {
-      // 宿主的 zod 中间层会用 describe() 文案拼错误信息，空 intent 先在入口给一句人话。
-      if (!isRecord(raw) || typeof raw.intent !== "string" || raw.intent.trim().length === 0) {
-        return reply("Invalid arguments: intent must not be empty; state what to do in one sentence.", null);
-      }
-      const parsed = PARAMETERS.safeParse(raw);
-      if (!parsed.success) return reply(`Invalid arguments: ${parsed.error.message}`, null);
-
-      const input: HindsightToolInput = parsed.data;
-
-      // 用法问句意图拦截：当用户/Agent 询问工具调用格式或用法时，给出确定性指引，避免误打入向量库
-      if (input.content === undefined && input.file === undefined && USAGE_INQUIRY_PATTERN.test(input.intent)) {
-        return reply(renderUsageGuide(), null);
-      }
-
-      const runtime = getRuntime();
-      if (runtime === undefined) {
-        return reply(describeDiscovery(await loadConfig(ctx.cwd, ctx.agent.name), ctx.cwd), null);
-      }
-
-      const env: ExecutionEnv = { role: ctx.agent.name, isReadonly: ctx.agent.kind === "sub" };
-      // 子代理只读（INV-6）：只有 retain 会消费 content/file，带载荷的调用不必等判定就能
-      // 拒绝；判定出来的写动作由 core 在发出请求前再拦一次。
-      if (env.isReadonly && (input.content !== undefined || input.file !== undefined)) {
-        const guard = readonlyGuard();
-        runtime.recordOperation({ status: "hint", actions: [], hint: guard.hint.scenario, role: ctx.agent.name });
-        pi.logger.info("hindsight.tool.guard", { scenario: guard.hint.scenario, role: ctx.agent.name });
-        return reply(renderOutcome(guard), guard);
-      }
-
-      const outcome = await executeToolInput(input, runtime.config, runtime.client, createJudgePort(ctx), env, {
-        decompose: createDecomposerPort(pi, ctx, runtime.config, runtime.promptPack),
-        nameLookup: createNameLookupPort(runtime.client),
-        queue: runtime.queue,
-        judgeOverrides: runtime.promptPack.judge,
-      });
-
-      const executed = outcome.status === "ok" ? outcome.actions : outcome.completed;
-      runtime.recordOperation({
-        status: outcome.status,
-        actions: executed.map((action) => action.action),
-        hint: outcome.status === "hint" ? outcome.hint.scenario : null,
-        role: ctx.agent.name,
-      });
-      pi.logger.info("hindsight.tool.result", {
-        status: outcome.status,
-        actions: executed.map((action) => action.action),
-        wrote: executed.some((action) => isWriteAction(action.action)),
-        failures: outcome.status === "ok" ? outcome.failures.length : undefined,
-        hint: outcome.status === "hint" ? outcome.hint.scenario : undefined,
-      });
-      return reply(renderOutcome(outcome), outcome);
-    },
-  });
-}
-
-export function registerHindsightTool(pi: ExtensionAPI): void {
-  registerTool(pi, getBuiltinPromptPack().guidance.toolDescription);
+function sessionKey(ctx: ExtensionContext): string {
+  return ctx.sessionManager.getSessionId() ?? ctx.sessionManager.getSessionFile() ?? "anonymous";
 }
 
 /**
- * 会话装配读到生效提示词包后切换工具描述：文案来自提示词包，而工具在会话开始前就
- * 已按内置包注册过一次，这里按包内容重新注册；描述没变就不重复注册。
- */
-export function applyPromptPack(pack: PromptPack): void {
-  if (toolHost === undefined || activeToolDescription === pack.guidance.toolDescription) return;
-  registerTool(toolHost, pack.guidance.toolDescription);
-}
-
-/**
- * 会话笔记写完后的「该记就记」提醒。
- *
- * 与工具注册分开：它监听的是宿主事件而不是工具面，装配点也不同（入口 index 同时调用两者）。
- * 提醒只发一次——它该纠正的是「整场会话都没想起来 retain」这种模式，而不是每写一次笔记就催一次。
+ * 会话笔记写完后的「该记就记」提醒。只在 `retainNudge: true` 时存在；默认配置下
+ * 监听器直接返回，不发消息、不读提示词包。提醒按会话计一次：压缩把早先的提醒挤出
+ * 上下文后，这次提醒才算「没提醒过」。
  */
 export function registerRetainNudge(pi: ExtensionAPI): void {
-  // 新会话与压缩后都重新给一次机会：压缩把早先的提醒挤出上下文，这次提醒才算「没提醒过」。
+  const nudged = new Set<string>();
+
   pi.on("session_start", (_event, ctx) => {
-    if (ctx.agent.kind !== "sub") retainNudgeSent = false;
+    if (ctx.agent.kind !== "sub") nudged.delete(sessionKey(ctx));
   });
   pi.on("session_compact", (_event, ctx) => {
-    if (ctx.agent.kind !== "sub") retainNudgeSent = false;
+    if (ctx.agent.kind !== "sub") nudged.delete(sessionKey(ctx));
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
-    if (event.toolName !== "context_notes" || retainNudgeSent) return;
+    if (event.toolName !== "context_notes") return;
     // 子代理只读（INV-6），提示它去 retain 等于提示一次必然失败的调用。
     if (ctx.agent.kind === "sub") return;
-    const runtime = getRuntime();
-    if (runtime === undefined || !canRetainAnywhere(runtime.config)) return;
-    retainNudgeSent = true;
+    const runtime = runtimeFor(ctx);
+    if (runtime === undefined || runtime.config.retainNudge !== true) return;
+    if (!canRetainAnywhere(runtime.config)) return;
+    const key = sessionKey(ctx);
+    if (nudged.has(key)) return;
+    nudged.add(key);
     try {
       pi.sendMessage(
         {
@@ -207,149 +684,9 @@ export function registerRetainNudge(pi: ExtensionAPI): void {
       );
     } catch (error) {
       // 提醒是加分项：注入失败只记一条，绝不把异常抛回宿主的工具事件。
-      pi.logger.warn("hindsight.nudge.failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
+      pi.logger.warn("hindsight.nudge.failed", { error: messageOf(error) });
     }
   });
-}
-
-interface ToolReply {
-  readonly content: Array<{ readonly type: "text"; readonly text: string }>;
-  readonly details: { readonly outcome: ToolOutcome | null };
-}
-
-function reply(text: string, outcome: ToolOutcome | null): ToolReply {
-  return { content: [{ type: "text", text }], details: { outcome } };
-}
-
-// ─────────────────────────────────────────────────────────────
-// 判定端口：omp judge 角色（System One）
-// ─────────────────────────────────────────────────────────────
-
-/**
- * 判定端口只需要这四样宿主事实；收窄到 `Pick` 之后，工具调用之外的装配也能接同一个端口。
- *
- * core 的题目形状与 omp 的 `ChoiceQuestion` 同形；判定结果只留 choice/confidence/
- * probabilities 三个字段，宿主后端的额外字段不进 core 的判定链。
- */
-export type JudgeHost = Pick<ExtensionContext, "cwd" | "modelRegistry" | "model" | "sessionManager">;
-
-export function createJudgePort(ctx: JudgeHost): JudgePort {
-  return async (state, questions) => {
-    const settings = (await Settings.current) ?? (await Settings.loadReadOnly({ cwd: ctx.cwd }));
-    const judge = resolveJudge({
-      settings,
-      registry: ctx.modelRegistry,
-      sessionModel: ctx.model,
-      sessionId: ctx.sessionManager.getSessionId(),
-      purpose: "hindsight",
-      onUsage: journalJudgmentUsage(ctx.sessionManager),
-    });
-    const result = await judge.judge({
-      state: state as JudgmentState,
-      questions: questions as unknown as Questions,
-    });
-    const answers: Record<string, JudgeAnswer> = {};
-    for (const [id, answer] of Object.entries(result.answers)) {
-      if (answer.type !== "choice") continue;
-      answers[id] = { choice: answer.choice, confidence: answer.confidence, probabilities: answer.probabilities };
-    }
-    const missing = Object.keys(questions).filter((id) => answers[id] === undefined);
-    if (missing.length > 0) throw new Error(`Judge did not answer: ${missing.join(", ")}`);
-    return answers;
-  };
-}
-
-// ─────────────────────────────────────────────────────────────
-// 解构端口：decomposerRole
-// ─────────────────────────────────────────────────────────────
-
-export function createDecomposerPort(
-  pi: Pick<ExtensionAPI, "logger">,
-  ctx: JudgeHost,
-  config: HindsightConfig,
-  pack: PromptPack,
-): DecomposerPort {
-  return async (intent) => {
-    try {
-      const settings = (await Settings.current) ?? (await Settings.loadReadOnly({ cwd: ctx.cwd }));
-      const role = config.decomposerRole;
-      const model = resolveRoleChain(role, settings, roleCandidatePool(role, settings, ctx.modelRegistry))[0]?.model;
-      if (model === undefined) throw new Error(`模型角色 ${role} 没有可用候选`);
-      const sessionId = ctx.sessionManager.getSessionId();
-      const response = await completeSimple(
-        model,
-        {
-          systemPrompt: [pack.decomposer.system],
-          messages: [{ role: "user", content: [{ type: "text", text: intent }], timestamp: Date.now() }],
-        },
-        {
-          apiKey: ctx.modelRegistry.resolver(model, sessionId),
-          sessionId,
-          maxTokens: 3000,
-          // 解构是机械切分：开思考会让思考预算吃掉整段输出（stopReason=length），
-          // 结果只剩空数组，等于每次都走本地切分。但 `magpie/group/*` 这类路由模型
-          // 仍会思考约 1200 token，所以预算按实测留到 3000。
-          disableReasoning: true,
-          signal: config.timeoutMs > 0 ? AbortSignal.timeout(config.timeoutMs) : undefined,
-        },
-      );
-      if (response.stopReason === "error" || response.stopReason === "length") {
-        throw new Error(`解构模型没有给出完整输出（${response.stopReason}）${response.errorMessage ?? ""}`);
-      }
-      const text = response.content
-        .filter((block) => block.type === "text")
-        .map((block) => block.text)
-        .join("\n");
-      const bankIds = new Set(config.banks.map((bank) => bank.id));
-      return parseSteps(text).map((step) => {
-        if (step.target === null || bankIds.has(step.target) || matchPath(step.target) !== null) return step;
-        // 模型会编出既不是 bank 短名、也不是已登记路径的 target；留着它只会把选库带进歧义。
-        pi.logger.warn("hindsight.decompose.target_dropped", { target: step.target });
-        return { ...step, target: null };
-      });
-    } catch (error) {
-      // 解构失败回退单步（契约 §二.2）：core 收到空数组就本地切分，用户的原文不会丢。
-      pi.logger.warn("hindsight.decompose.failed", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return [];
-    }
-  };
-}
-
-function parseSteps(text: string): DecomposedStep[] {
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(text);
-  const body = (fenced?.[1] ?? text).trim();
-  const start = body.indexOf("{");
-  const end = body.lastIndexOf("}");
-  if (start < 0 || end <= start) return [];
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(body.slice(start, end + 1));
-  } catch {
-    return [];
-  }
-  const raw = isRecord(parsed) && Array.isArray(parsed.steps) ? parsed.steps : Array.isArray(parsed) ? parsed : [];
-  const steps: DecomposedStep[] = [];
-  for (const entry of raw) {
-    if (!isRecord(entry)) continue;
-    const command = typeof entry.command === "string" ? entry.command.trim() : "";
-    if (command.length === 0) continue;
-    steps.push({
-      command,
-      payload: optionalText(entry.payload),
-      file: optionalText(entry.file),
-      target: optionalText(entry.target),
-    });
-  }
-  return steps;
-}
-
-function optionalText(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -383,8 +720,7 @@ function idsNamed<T>(
 }
 
 function exactlyOne(ids: readonly string[]): string | null {
-  const only = ids.length === 1 ? ids[0] : undefined;
-  return only ?? null;
+  return ids.length === 1 ? ids[0]! : null;
 }
 
 interface NamedTreeNode {
@@ -406,9 +742,8 @@ function pagesIn(nodes: readonly NamedTreeNode[]): NamedTreeNode[] {
 /**
  * 名称 → 远端 id 的兜底查询。
  *
- * judge 与槽位提取器拿到的目标常常只是资产名（「刷新心智模型「项目路线」」）；
- * 这里用真实列表端点把它换成 id。同名多份时返回 null：猜一个 id 会把写入送到错误的
- * 资产上，宁可让执行层报「无法确定」。
+ * legacy 判定拿到的目标常常只是资产名（「刷新心智模型「项目路线」」）；这里用真实列表
+ * 端点把它换成 id。同名多份时返回 null：猜一个 id 会把写入送到错误的资产上。
  */
 export function createNameLookupPort(client: HindsightHttpClient): NameLookupPort {
   return {
@@ -448,8 +783,39 @@ export function createNameLookupPort(client: HindsightHttpClient): NameLookupPor
 }
 
 // ─────────────────────────────────────────────────────────────
-// 文本：回执与提示
+// 结果记录与文本渲染
 // ─────────────────────────────────────────────────────────────
+
+interface ToolReply {
+  readonly content: Array<{ readonly type: "text"; readonly text: string }>;
+  readonly details: { readonly outcome: ToolOutcome | null };
+}
+
+function reply(text: string, outcome: ToolOutcome | null): ToolReply {
+  return { content: [{ type: "text", text }], details: { outcome } };
+}
+
+function recordOutcome(
+  pi: ExtensionAPI,
+  runtime: HindsightPluginRuntime,
+  outcome: ToolOutcome,
+  ctx: ExtensionContext,
+): void {
+  const executed = outcome.status === "ok" ? outcome.actions : outcome.completed;
+  runtime.recordOperation({
+    status: outcome.status,
+    actions: executed.map((action) => action.action),
+    hint: outcome.status === "hint" ? outcome.hint.scenario : null,
+    role: ctx.agent.name ?? null,
+  });
+  pi.logger.info("hindsight.tool.result", {
+    status: outcome.status,
+    actions: executed.map((action) => action.action),
+    wrote: executed.some((action) => isWriteAction(action.action)),
+    failures: outcome.status === "ok" ? outcome.failures.length : undefined,
+    hint: outcome.status === "hint" ? outcome.hint.scenario : undefined,
+  });
+}
 
 function renderOutcome(outcome: ToolOutcome): string {
   if (outcome.status === "hint") {
@@ -495,10 +861,20 @@ function receiptLine(receipt: Receipt | null): string {
       return receipt.operationId.length === 0
         ? `: submitted (${receipt.payloadKind})`
         : `: submitted (${receipt.payloadKind}), operation \`${receipt.operationId}\``;
-    case "recall":
-      return `: ${receipt.matchCount} match(es)`;
+    case "recall": {
+      const reached = receipt.reached?.length ? ` · reached ${receipt.reached.join(", ")}` : "";
+      const failed = receipt.failed?.length ? ` · failed ${receipt.failed.join(", ")}` : "";
+      const reason = receipt.reason === undefined ? "" : ` · ${receipt.reason}`;
+      return `: ${receipt.matchCount} match(es)${receipt.engine === undefined ? "" : ` via ${receipt.engine}`}${reached}${failed}${reason}`;
+    }
     case "knowledge_page":
       return `: page \`${receipt.pagePath}\` (source query: ${receipt.sourceQuery})`;
+    case "delegated_recall": {
+      const job = receipt.jobId === undefined ? "" : `, proc://${receipt.jobId}`;
+      return `: ${receipt.disposition} agent://${receipt.agentId}${job} (request ${receipt.requestId})`;
+    }
+    default:
+      return `: ${receipt.kind} ${receipt.code} — ${receipt.reason}`;
   }
 }
 
@@ -521,4 +897,8 @@ function readonlyGuard(): HintOutcome {
     },
     completed: [],
   };
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

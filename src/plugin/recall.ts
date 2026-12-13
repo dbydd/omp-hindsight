@@ -7,18 +7,22 @@
  * 看不到文档正文（INV-12）。所有可调参数都从 `runtime.config` 取，这里不埋默认值。
  */
 
-import type { CustomMessagePayload } from "@oh-my-pi/pi-coding-agent";
+import type { CustomMessagePayload, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { RECALL_FENCE } from "../../ssot/spec.ts";
 import type { RecallOptions } from "../core/client.ts";
-import { decideInjection, type ChoiceQuestion, type ExecutionEnv, type JudgePort } from "../core/judge.ts";
+import type { ChoiceQuestion, ExecutionEnv, InjectionDecision, InjectionInput, JudgePort } from "../core/judge.ts";
 import { buildPath } from "../core/paths.ts";
 import type { PromptPack } from "../core/prompt-pack.ts";
 import { filterByAnchors, reciprocalRankFusion, type ScoredCandidate } from "../core/rank.ts";
 import type { BankConfig, HindsightConfig, InternalPath, TagsMatch } from "../core/types.ts";
 import type { HindsightPluginRuntime } from "./runtime.ts";
+import type { RecallDispatch, RecallRequest, RecallTrigger } from "./recall-service.ts";
 
 /** 消息渲染器按这个 customType 注册；注入与展示共用同一个标识。 */
 export const RECALL_MESSAGE_TYPE = "hindsight.recall";
+
+/** 原生 seeker 的被动交付回执；与召回卡片共用渲染入口。 */
+export const RECALL_HANDLE_MESSAGE_TYPE = "hindsight.recall.handle";
 
 /** 反向踩坑通道的标签：由知识库侧的约定写入，插件只读。 */
 const ANTI_PATTERN_TAG = "knowledge:anti_pattern";
@@ -196,6 +200,17 @@ export interface RecallFactDetail {
 export interface RecallMessageDetails {
   /** 围栏名，渲染器用它决定卡片头部。 */
   readonly fence: string;
+  readonly trigger?: RecallTrigger;
+  readonly engine?: "programmatic" | "judge";
+  readonly anchorId?: string | null;
+  readonly delegation?: {
+    readonly engine: "subagent";
+    readonly agentId: string;
+    readonly jobId?: string;
+    readonly requestId: string;
+    readonly disposition: "started" | "joined" | "reused";
+    readonly anchorId: string | null;
+  };
   /** 这一轮实际发出去的自适应查询，供人核对"为什么召回了这些"。 */
   readonly query: string;
   /** 进判定 focus 的任务上下文；渲染器与 `hindsight://` 调试据此核对重排看到了什么。 */
@@ -235,6 +250,9 @@ export function setRecallLogger(next: RecallLogger | undefined): void {
 }
 
 export interface AdaptiveRecallOptions {
+  /** 调用方已经确定的完整库集合；不提供时才使用配置中的可召回库。 */
+  readonly banks?: readonly BankConfig[];
+  readonly signal?: AbortSignal;
   /** 进判定 focus 的任务上下文；没有就是 null。 */
   readonly taskContext?: string | null;
   /** 触发点，进注入判定：turn-end 是误注入高发区，判据据此校准。 */
@@ -253,6 +271,13 @@ export interface AdaptiveRecallOptions {
 function warn(message: string, context: Record<string, unknown>): void {
   logger?.warn(message, context);
 }
+// The explicit legacy lane alone loads this adapter; programmatic recall never initializes it.
+let injectionModule: typeof import("../core/judge.ts") | undefined;
+type JudgeInjectionFn = (input: InjectionInput, config: HindsightConfig, env: ExecutionEnv, judgePort: JudgePort, overrides?: PromptPack["judge"]) => Promise<InjectionDecision>;
+async function injectionDecision(...args: Parameters<JudgeInjectionFn>): Promise<InjectionDecision> {
+  injectionModule ??= await import("../core/judge.ts");
+  return injectionModule.decideInjection(...args);
+}
 
 // ─────────────────────────────────────────────────────────────
 // 主流程
@@ -264,19 +289,74 @@ export async function performAdaptiveRecall(
   judgePort: JudgePort,
   options: AdaptiveRecallOptions = {},
 ): Promise<CustomMessagePayload | undefined> {
+  const dispatch = await assembleRecall(runtime, query, options.banks ?? runtime.config.banks.filter((bank) => bank.recall.enabled), {
+    ...options,
+    trigger: "explicit",
+    judgePort,
+    programmatic: false,
+  });
+  return dispatch.message;
+}
+
+/** Shared inline entry point. The supplied request scope is authoritative and never expanded. */
+export async function recallInline(
+  ctx: ExtensionContext,
+  runtime: HindsightPluginRuntime,
+  req: RecallRequest,
+  engine: "programmatic" | "judge",
+): Promise<Extract<RecallDispatch, { kind: "inline" }>> {
+  if (!runtime.config.enabled || runtime.config.recallMode === "off") {
+    return { kind: "inline", engine, reached: [], failed: [], reason: "recall_disabled: 配置已关闭召回" };
+  }
+  if (req.signal?.aborted) return { kind: "inline", engine, reached: [], failed: [], reason: "aborted: 召回已取消" };
+  const query = req.query.trim().slice(0, Math.max(1, runtime.config.recallMaxQueryChars));
+  if (query.length === 0) return { kind: "inline", engine, reached: [], failed: [], reason: "missing_query: 检索问题为空" };
+  if (req.banks.length === 0 || req.banks.some((bank) => !bank.recall.enabled)) {
+    return { kind: "inline", engine, reached: [], failed: req.banks.map((bank) => bank.id), reason: "bank_disabled: 目标库不可召回" };
+  }
+  let judgePort: JudgePort | undefined;
+  if (engine === "judge") {
+    // Intentional lazy boundary: loading the legacy adapter initializes System One.
+    const { createLegacyJudgePort } = await import("./legacy-judge.ts");
+    judgePort = createLegacyJudgePort(ctx);
+  }
+  return assembleRecall(runtime, query, req.banks, {
+    trigger: req.trigger,
+    engine,
+    anchorId: req.anchorId,
+    signal: req.signal,
+    programmatic: engine === "programmatic",
+    judgePort,
+    env: { role: ctx.agent.name, isReadonly: runtime.readOnly },
+  });
+}
+
+interface AssembleRecallOptions extends AdaptiveRecallOptions {
+  readonly trigger?: RecallTrigger;
+  readonly engine?: "programmatic" | "judge";
+  readonly anchorId?: string | null;
+  readonly programmatic: boolean;
+  readonly judgePort?: JudgePort;
+}
+
+async function assembleRecall(
+  runtime: HindsightPluginRuntime,
+  query: string,
+  banks: readonly BankConfig[],
+  options: AssembleRecallOptions,
+): Promise<Extract<RecallDispatch, { kind: "inline" }>> {
+  const engine = options.engine ?? "programmatic";
+  if (banks.length === 0) return { kind: "inline", engine, reached: [], failed: [], reason: "bank_disabled: 没有可召回库" };
   try {
     const config = runtime.config;
-    const banks = config.banks.filter((bank) => bank.recall.enabled);
-    if (banks.length === 0) return undefined;
-
     const trimmed = query.trim().slice(0, Math.max(1, config.recallMaxQueryChars));
-    if (trimmed.length === 0) return undefined;
+    if (trimmed.length === 0) return { kind: "inline", engine, reached: [], failed: [], reason: "missing_query: 检索问题为空" };
 
     const sampled = (options.taskContext ?? "").trim();
     const context = sampled.length === 0 ? null : sampled;
 
     const settled = await Promise.allSettled(
-      banks.map(async (bank) => ({ bank, hits: await recallBank(runtime, bank, trimmed) })),
+      banks.map(async (bank) => ({ bank, hits: await recallBank(runtime, bank, trimmed, options.signal) })),
     );
 
     const reached: string[] = [];
@@ -293,7 +373,7 @@ export async function performAdaptiveRecall(
     }
     if (reached.length === 0) {
       warn("hindsight.recall.no_bank_reached", { banks: banks.map((bank) => bank.id) });
-      return undefined;
+      return { kind: "inline", engine, reached, failed: banks.map((bank) => bank.id), reason: "all_banks_unavailable: 没有可用记忆库" };
     }
 
     // 先剔掉本会话已经注入过的：判据里「模型已在用同一条」是推理，这里是事实。
@@ -304,7 +384,7 @@ export async function performAdaptiveRecall(
     // 没有注入判定时，用确定性的词法锚点门禁顶替它：只保留与查询共享至少
     // `recallProgrammaticMinSharedTerms` 个实词锚点的候选。锚点取查询而不是任务上下文——
     // 上下文有数万字，任何候选都能撞上一两个词，门禁会形同虚设。
-    const minShared = config.recallInjectJudge ? 0 : Math.max(0, config.recallProgrammaticMinSharedTerms);
+    const minShared = options.programmatic || !config.recallInjectJudge ? Math.max(0, config.recallProgrammaticMinSharedTerms) : 0;
     const regular = filterByAnchors(
       unique.filter((hit) => !hit.antiPattern),
       trimmed,
@@ -318,25 +398,29 @@ export async function performAdaptiveRecall(
     // （此时的截断本身就是一次取舍，而取舍正是 judge 的活）。后一种只有在有任务上下文时
     // 才值得花一次判定。更重要的是：只有候选总数多于 topK 真正需要截断淘汰时才值得花一次判定，
     // 候选总数本就不足 topK 时直接通过 RRF 融合或分数排序即可，避免无谓消耗一次 LLM judge。
-    const needsRerank =
+    const needsRerank = !options.programmatic &&
       config.recallRerankJudge &&
       regular.length > topK && (banksWithHits.size > 1 || context !== null);
     const chosen =
       regular.length === 0
         ? []
         : needsRerank
-          ? (await rerank(config, runtime.promptPack, trimmed, regular, judgePort, context)).slice(0, topK)
-          : banksWithHits.size > 1
+          ? (await rerank(config, runtime.promptPack, trimmed, regular, options.judgePort!, context)).slice(0, topK)
+          : options.programmatic || banksWithHits.size > 1
             ? reciprocalRankFusion(regular.map(toScoredCandidate)).map((c) => c.hit).slice(0, topK)
           : byScore(regular).slice(0, topK);
 
     const pooled = [...chosen, ...antiPatterns];
-    if (pooled.length === 0) return undefined;
+    if (pooled.length === 0) {
+      return { kind: "inline", engine, reached, failed: [], reason: "no_matches: 没有符合锚点与预算的记忆" };
+    }
 
     // 召回之后还有一道关：这些候选该不该占用这一轮的上下文。重排解决的是「哪条最贴题」，
     // 这里解决的是「给不给」——关键词撞车、模型已在用同一条、与当前动作无关，都是重排
     // 分数看不出来的，只有同时看到候选与任务上下文的判定能拦。
-    const injection = await decideInjection(
+    const injection: InjectionDecision = options.programmatic
+      ? { inject: true, basis: "fallback", confidence: 1 }
+      : await injectionDecision(
       {
         trigger: options.trigger ?? "prompt",
         query: trimmed,
@@ -352,7 +436,7 @@ export async function performAdaptiveRecall(
       },
       config,
       options.env ?? { role: null, isReadonly: false },
-      judgePort,
+      options.judgePort!,
       runtime.promptPack.judge,
     );
     if (!injection.inject) {
@@ -361,7 +445,7 @@ export async function performAdaptiveRecall(
         candidates: pooled.length,
         confidence: injection.confidence,
       });
-      return undefined;
+      return { kind: "inline", engine, reached, failed: [], reason: `judge_suppressed: 注入判定未通过 (${injection.confidence})` };
     }
 
     const facts: RecallFactDetail[] = pooled.map(toDetail);
@@ -373,24 +457,34 @@ export async function performAdaptiveRecall(
       injection: { basis: injection.basis, confidence: injection.confidence },
       banks: reached,
       facts,
+      trigger: options.trigger,
+      engine,
+      anchorId: options.anchorId,
     };
     return {
-      customType: RECALL_MESSAGE_TYPE,
-      content: renderRecallContent(config.recallQueryPreamble, details),
-      display: true,
-      details,
-      attribution: "agent",
+      kind: "inline",
+      engine,
+      reached,
+      failed: banks.filter((bank) => !reached.includes(bank.id)).map((bank) => bank.id),
+      message: {
+        role: "custom",
+        timestamp: Date.now(),
+        customType: RECALL_MESSAGE_TYPE,
+        content: renderRecallContent(config.recallQueryPreamble, details),
+        display: true,
+        details,
+        attribution: "agent",
+      } as CustomMessagePayload,
     };
   } catch (error) {
     warn("hindsight.recall.failed", { error: error instanceof Error ? error.message : String(error) });
-    return undefined;
+    return { kind: "inline", engine, reached: [], failed: banks.map((bank) => bank.id), reason: `recall_failed: ${error instanceof Error ? error.message : String(error)}` };
   }
 }
 
-async function recallBank(runtime: HindsightPluginRuntime, bank: BankConfig, query: string): Promise<BankHit[]> {
-  const signal = runtime.config.recallTimeoutMs > 0
-    ? AbortSignal.timeout(runtime.config.recallTimeoutMs)
-    : undefined;
+async function recallBank(runtime: HindsightPluginRuntime, bank: BankConfig, query: string, callerSignal?: AbortSignal): Promise<BankHit[]> {
+  const timeout = runtime.config.recallTimeoutMs > 0 ? AbortSignal.timeout(runtime.config.recallTimeoutMs) : undefined;
+  const signal = callerSignal === undefined ? timeout : timeout === undefined ? callerSignal : AbortSignal.any([callerSignal, timeout]);
   const [main, antiPatterns] = await Promise.all([
     sendRecall(runtime, bank, query, signal, false),
     runtime.config.recallAntiPatternGuard

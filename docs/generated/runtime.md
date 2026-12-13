@@ -1,6 +1,6 @@
 # 运行时机制
 
-> 由 `ssot/gen.ts` 从 `ssot/spec.ts`（SPEC_VERSION 1.0.0）生成，不要手改。
+> 由 `ssot/gen.ts` 从 `ssot/spec.ts`（SPEC_VERSION 3.0.0）生成，不要手改。
 > 源切片：`RECALL_LAYERS`、`QUEUE_*`、`JUDGE_QUESTIONS`、`CONTEXT_PROJECTIONS`、`TOOL_PARAMETERS`、`MODULES`
 
 
@@ -8,22 +8,31 @@
 
 | 参数名 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `intent` | string | **是** | 简短操作意图（供 System One 模型进行毫秒级判定） |
-| `content` | string | 否 | 可选大段文本正文（与 intent 隔离，不传给判定模型，避免 Token 浪费与注意力污染） |
-| `file` | string | 否 | 可选本地文件相对路径指针（插件直接读取物理文件，零 Token 损耗） |
-| `target` | string | 否 | 可选显式目标虚拟路径（如 hindsight://vault/pages/xxx）或 Bank ID |
+| `action` | string | 否 | Canonical explicit action ID. When supplied, it takes precedence over intent. |
+| `intent` | string | 否 | Legacy natural-language intent; required only when action is omitted. |
+| `content` | string | 否 | Optional large text body; isolated from legacy classification. |
+| `file` | string | 否 | Optional local file path read directly by the plugin. |
+| `target` | string | 否 | Optional bank short name or registered hindsight:// target. |
+| `query` | string | 否 | Nonblank retrieval or synthesis query. |
+| `id` | string | 否 | Document, node, model, or operation ID. |
+| `lookupName` | string | 否 | Exact current node name within the selected bank. |
+| `name` | string | 否 | New page, folder, or mental-model name. |
+| `sourceQuery` | string | 否 | Source query used to create or refresh an entity. |
+| `parentId` | string\|null | 否 | Parent node ID; null moves a page to root. Omission leaves it unchanged. |
+| `tags` | string[] | 否 | Tags; an explicit empty array clears tags. |
+| `refresh` | boolean | 否 | Refresh the backing model after patching a knowledge page. |
 
 ## recall 分层
 
-| 层 | 名称 | 来源 | 触发 | 成本 | 预算键 |
+| 层 | 名称 | 来源 | 触发 | 成本 | 执行预算 |
 | --- | --- | --- | --- | --- | --- |
-| L1 | 常驻 | `mental-models` | `prompt-rebuild` | zero-retrieval | `banks[].recall.maxTokens` |
-| L2 | 每轮 | `recall` | `before-agent-start/context` | one-recall | `banks[].recall.maxTokens` |
-| L3 | 显式 | `tool-or-command` | `on-demand` | judge+operation | `judge:budget` |
+| L1 | 默认被动 | `native-subagent` | `post-compaction` | native-task | `harness-managed` |
+| L2 | 可选被动 | `configured-engine` | `context\|turn-end` | configured-engine | `none` |
+| L3 | 显式 | `tool-or-command` | `explicit` | configured-engine | `none` |
 
 ## 注入围栏
 
-- 角色：`user`
+- 角色：`custom`
 - 围栏：`<hindsight_memories>` … `</hindsight_memories>`
 - 前言键：`recall.preamble`
 
@@ -41,6 +50,8 @@
 
 ## judge 决策点
 
+Static questions below are pack-required. `candidate_rerank` is dynamic and separate.
+
 | 问题 | 选项来源 | 提问条件 |
 | --- | --- | --- |
 | `intent_cardinality` | `atomic`<br>`composite` | 总是提问 |
@@ -52,6 +63,10 @@
 | `operation_action` | `list`<br>`get`<br>`cancel`<br>`delete_document` | `action_family` ∈ {operation_view} |
 | `target_bank` | 配置的 bank 列表 | `action_family` ∈ {memory_query, memory_retain, knowledge_base, mental_model, operation_view} |
 | `inject_decision` | `inject`<br>`skip` | 总是提问 |
+
+| 问题 | 选项来源 | 提问条件 |
+| --- | --- | --- |
+| `candidate_rerank` | dynamic candidate criteria | recall judge lane only |
 
 ## 上下文组合与隔离矩阵（CONTEXT_PROJECTIONS）
 
@@ -75,6 +90,12 @@
 | `retain` | Asynchronously submitted decision or fact for retention | `bank`<br>`payloadKind`<br>`operationId`<br>`resourcePath` |
 | `recall` | Recalled relevant facts and evidence chunks | `matchCount`<br>`facts`<br>`chunkPaths` |
 | `knowledge_page` | Knowledge page created or refreshed | `pagePath`<br>`sourceQuery`<br>`tags`<br>`operationId` |
+| `delegated_recall` | Native seeker started, joined, or reused | `requestId`<br>`agentId`<br>`jobId`<br>`disposition` |
+| `recall_dispatch` | Selected engine and trigger, or a precise skip reason | `engine`<br>`trigger`<br>`code`<br>`reason` |
+| `recall_unavailable` | Delegation unavailable before launch; denial and abort never fall back | `reason`<br>`fallback` |
+| `recall_disabled` | Recall disabled by config or missing configuration | `code`<br>`reason` |
+| `ambiguous_target` | Bank or leaf target is ambiguous or conflicting | `target`<br>`reason` |
+| `partial_outcome` | Some requested banks or operations failed | `reached`<br>`failed`<br>`reason` |
 
 ## 启发式引导规范（HINT_TEMPLATES）
 
@@ -85,6 +106,13 @@
 | `not_found` | Target resource or operation was not found. | Check existing resources with directory read or verify the resource ID. |
 | `readonly_subagent_guard` | Write operation blocked in readonly subagent environment. | Pass content or findings back to main session to execute the write. |
 | `offline_queued` | Remote Hindsight instance temporarily offline; payload saved to local retry queue. | Payload is queued in local filesystem and will automatically retry in background. |
+| `recall_disabled` | Recall is disabled; no engine or fallback may run. | Enable recall in config or explicitly reflect instead. |
+| `agent_unavailable` | Native seeker delegation is unavailable before launch. | Inspect role discovery/job-manager diagnostics; use the configured programmatic fallback only when permitted. |
+| `policy_denied` | Host policy denied recall or task admission. | Ask the operator to grant the required task policy; do not retry through another engine. |
+| `ambiguous_target` | The target does not identify exactly one eligible bank and leaf. | Supply a canonical bank short name and exact leaf or ID. |
+| `partial_outcome` | Some banks or operations did not complete. | Inspect reached/failed banks and retry only the failed scope. |
+| `recursion_guard` | A Hindsight seeker cannot spawn children. | Return evidence to the owning main session instead. |
+| `policy_changed` | The configuration or caller scope changed after planning. | Issue a fresh hindsight call under the current policy. |
 
 ## 失败模式
 
@@ -108,12 +136,17 @@
 | `paths` | core | PATH_ROUTES 路由匹配、参数解码、pathMapping 反解本地路径 |
 | `render` | core | 各路由的文档渲染（列表分页、叶正文、引用行） |
 | `queue` | core | QUEUE_* 状态机、原子 rename claim、恢复 |
-| `shaping` | core | retainContent/toolFilter/strip 应用、JSONL 整形 |
-| `judge` | core | JUDGE_QUESTIONS 问答、裁剪、日志、判定转操作 |
-| `ops` | core | 按 OPERATIONS 执行具体操作并返回路径 |
-| `runtime` | core | HindsightRuntime 状态单例（client+config+healthy），只存状态不做装配 |
-| `lifecycle` | adapter | omp 事件接入：session_start/shutdown、before_agent_start、context、agent_end |
-| `recall` | adapter | RECALL_LAYERS 实现：L1 拼接、L2 查询构造与注入、围栏 |
+| `shaping` | core | Reserved content-shaping compatibility knobs; inert |
+| `judge` | core | Legacy lazy judgment only; no plugin judge on default routes |
+| `direct` | core | Pure typed/intent planning, target provenance, and conservative approval |
+| `ops` | core | Execute ToolActionId HTTP dispositions and return typed receipts |
+| `slots` | core | Materialize ActionInputFields for typed and legacy requests |
+| `decomposer` | core | Legacy-only decomposition behind an explicit port |
+| `payload` | core | Exact typed retain payload loading and magic/file semantics |
+| `plugin/runtime` | adapter | Caller-scoped runtime binding, immutable config generation, and journal |
+| `recall-service` | adapter | Async native delegation and owner-scoped dispatch without scheduler state |
+| `recall-host` | adapter | Native task/spawn hooks with true SessionManager.forkFrom conversation forks |
+| `legacy-judge` | adapter | Lazy omp judge/decomposer host bindings for legacy lanes |
 | `retain` | adapter | flush 时机表、pending 标记、tool entry 入队 |
 | `delivery` | adapter | Hindsight HTTP 异步提交端，离线时写入本地 retry-queue 并在后台重试 |
 | `tool` | entry | 单工具注册、审批级别、子代理只读 |

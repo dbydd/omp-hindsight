@@ -7,7 +7,7 @@
 
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { getOwner, onCleanup, signal, type UiNode } from "@oh-my-pi/pi-tui";
-import { getRuntime, probeRuntime } from "../runtime.ts";
+import { probeRuntime, runtimeFor } from "../runtime.ts";
 import { actionButton, el, span, textNode } from "./overlay-helpers.ts";
 import { openHindsightSheet, type SheetHost } from "./sheet.ts";
 
@@ -21,6 +21,8 @@ interface StatusView {
   readonly names: string;
   readonly pending: number;
   readonly detail: string;
+  readonly modes: string;
+  readonly triggers: string;
 }
 
 export class HindsightStatus {
@@ -42,7 +44,7 @@ export class HindsightStatus {
   }
 
   #snapshot(): StatusView {
-    const runtime = getRuntime();
+    const runtime = runtimeFor(this.ctx);
     if (runtime === undefined) {
       return {
         label: "Unconfigured",
@@ -51,6 +53,8 @@ export class HindsightStatus {
         names: "—",
         pending: 0,
         detail: "两份配置都不存在，或运行时尚未装配",
+        modes: "—",
+        triggers: "—",
       };
     }
     const status = runtime.status;
@@ -61,6 +65,8 @@ export class HindsightStatus {
       names: runtime.config.banks.map((bank) => bank.id).join(", ") || "—",
       pending: this.#pending,
       detail: status.healthy ? (status.version ?? "") : (status.error ?? "尚未探测"),
+      modes: `${runtime.config.routingMode} / ${runtime.config.recallMode} / ${runtime.config.passiveCadence}`,
+      triggers: runtime.config.passiveTriggers.join(", ") || "explicit-only",
     };
   }
 
@@ -73,7 +79,7 @@ export class HindsightStatus {
     const before = JSON.stringify(this.#viewSignal.peek());
     this.#refreshing = true;
     try {
-      const runtime = getRuntime();
+      const runtime = runtimeFor(this.ctx);
       if (runtime !== undefined && !runtime.status.healthy) await probeRuntime(runtime);
       const snapshot = runtime === undefined ? null : await runtime.queue.inspect();
       this.#pending = snapshot?.pending.length ?? 0;
@@ -136,6 +142,13 @@ export class HindsightStatus {
                   () => {
                     const current = view();
                     return [span(`Retain Queue: ${current.pending}`, current.pending > 0 ? "warning" : "muted")];
+                  },
+                  { truncate: "end" },
+                ),
+                textNode(
+                  () => {
+                    const current = view();
+                    return [span(`Modes: ${current.modes}`, "muted"), span(` · Passive: ${current.triggers}`, "dim")];
                   },
                   { truncate: "end" },
                 ),

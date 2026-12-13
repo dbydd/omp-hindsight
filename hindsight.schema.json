@@ -1,0 +1,453 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/dbydd/omp-hindsight/main/hindsight.schema.json",
+  "title": "omp-hindsight configuration",
+  "description": "Generated from ssot/spec.ts (SPEC_VERSION 3.0.0); do not edit. `baseUrl` and `banks` are required in the merged global + project configuration; a project override file may set any subset of keys.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "可选 JSON Schema 路径或 URL，供编辑器与 Agent 补全校验"
+    },
+    "baseUrl": {
+      "type": "string"
+    },
+    "apiKeyEnvVar": {
+      "type": "string",
+      "default": "HINDSIGHT_API_KEY"
+    },
+    "timeoutMs": {
+      "type": "number",
+      "default": 30000,
+      "description": "毫秒，HTTP 单次请求上限；0 为无限等"
+    },
+    "enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "false 时插件静止，不注册工具与路由"
+    },
+    "routingMode": {
+      "type": "string",
+      "default": "direct",
+      "enum": [
+        "direct",
+        "hybrid",
+        "judge"
+      ],
+      "description": "Typed actions always bypass classification."
+    },
+    "recallMode": {
+      "type": "string",
+      "default": "subagent",
+      "enum": [
+        "subagent",
+        "programmatic",
+        "judge",
+        "off"
+      ]
+    },
+    "passiveTriggers": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "post-compaction",
+          "context",
+          "turn-end"
+        ]
+      },
+      "default": [
+        "post-compaction"
+      ],
+      "description": "Empty means explicit-only."
+    },
+    "passiveCadence": {
+      "type": "string",
+      "default": "every-turn",
+      "enum": [
+        "every-turn",
+        "every-n-turns"
+      ]
+    },
+    "retainNudge": {
+      "type": "boolean",
+      "default": false
+    },
+    "recallModelRole": {
+      "type": "string",
+      "minLength": 1,
+      "default": "memory",
+      "description": "omp modelRoles 角色名（默认 memory → smol → 继承当前模型）、\"inherit\"，或精确 provider/model-id"
+    },
+    "recallEffort": {
+      "type": "string",
+      "enum": [
+        "lo",
+        "med",
+        "hi"
+      ],
+      "description": "lo | med | hi；宿主开启 task.enableEffort 时透传"
+    },
+    "recallSearchHints": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "可选检索提示词，随任务说明传给寻记忆子代理"
+    },
+    "recallFallback": {
+      "type": "string",
+      "default": "programmatic",
+      "enum": [
+        "programmatic",
+        "diagnostic"
+      ],
+      "description": "原生子代理不可用时的回退策略（绝不回落到 judge）"
+    },
+    "promptPack": {
+      "type": "string",
+      "default": "default",
+      "description": "提示词资源包名称或本地相对/绝对路径"
+    },
+    "banks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "唯一短名，资源树与 judge 选项都用它"
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "false 时该库完全不被加载：不建、不查、不写，资源树里也看不到"
+          },
+          "bankId": {
+            "type": "string",
+            "description": "支持 ${ROLE} 占位符"
+          },
+          "description": {
+            "type": "string",
+            "description": "业务职责描述，供主代理与检索子代理选库时作为证据"
+          },
+          "access": {
+            "type": "string",
+            "default": "read-write",
+            "description": "read | read-write"
+          },
+          "recall": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "default": true
+              },
+              "maxTokens": {
+                "type": "number",
+                "default": 1200
+              },
+              "coldStart": {
+                "type": "string",
+                "default": "recall",
+                "description": "mental-models | recall | off"
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": []
+              },
+              "tagsMatch": {
+                "type": "string",
+                "default": "any_strict",
+                "description": "any | any_strict | all | all_strict | exact"
+              }
+            },
+            "additionalProperties": false
+          },
+          "retain": {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "default": "manual",
+                "description": "manual | decision | auto | off"
+              },
+              "scopes": {
+                "description": "observationScopes，不允许留空：常用 \"per_tag\" | \"combined\" | \"all_tags\" | \"all_tags_strict\"，或非空标签组列表 string[][]",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "enum": [
+                      "per_tag",
+                      "combined",
+                      "all_tags",
+                      "all_tags_strict"
+                    ]
+                  },
+                  {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "array",
+                      "minItems": 1,
+                      "items": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    }
+                  }
+                ]
+              },
+              "constantTags": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": [
+                  "harness:omp"
+                ]
+              },
+              "autoTarget": {
+                "type": "boolean",
+                "default": true,
+                "description": "false 时该库不作为写操作的自动选库候选，仅在显式给出 target 时允许写入"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "if": {
+          "properties": {
+            "enabled": {
+              "const": false
+            }
+          },
+          "required": [
+            "enabled"
+          ]
+        },
+        "then": {
+          "required": [
+            "id"
+          ]
+        },
+        "else": {
+          "required": [
+            "id",
+            "bankId"
+          ],
+          "properties": {
+            "recall": {
+              "required": []
+            },
+            "retain": {
+              "required": [
+                "scopes"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "retainContent": {
+      "description": "Reserved; accepted without implementing content shaping."
+    },
+    "toolFilter": {
+      "description": "Reserved; accepted without implementing content shaping."
+    },
+    "strip": {
+      "description": "Reserved; accepted without implementing content shaping."
+    },
+    "recallBudget": {
+      "type": "string",
+      "default": "mid",
+      "description": "low | mid | high"
+    },
+    "recallTriggers": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Legacy trigger spellings migrate to passiveTriggers.",
+      "deprecated": true
+    },
+    "recallInSubagents": {
+      "type": "boolean",
+      "default": false,
+      "description": "Only legacy context/turn-end inline programmatic retrieval in ordinary children; never seeker injection, child compaction, or spawning."
+    },
+    "recallContextTurns": {
+      "type": "number",
+      "default": 4,
+      "description": "取样最近几轮对话作为任务上下文；每轮每种已配置角色各取最新一条"
+    },
+    "recallContextRoles": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "user",
+        "assistant",
+        "tool"
+      ],
+      "description": "任务上下文取样哪些角色：user | assistant | tool | toolResult"
+    },
+    "recallContextStrategy": {
+      "type": "string",
+      "default": "adaptive",
+      "description": "adaptive | user_only"
+    },
+    "recallDebounceTurns": {
+      "type": "number",
+      "default": 3,
+      "description": "连续无焦点位移跳过刷库的轮数，0为不防抖"
+    },
+    "recallMaxQueryChars": {
+      "type": "number",
+      "default": 2000
+    },
+    "recallIntentMaxChars": {
+      "type": "number",
+      "default": 800,
+      "description": "意图句进查询前的截断长度"
+    },
+    "recallSignatureMaxChars": {
+      "type": "number",
+      "default": 600,
+      "description": "报错指纹进查询前的截断长度"
+    },
+    "recallTurnSampleChars": {
+      "type": "number",
+      "default": 12000,
+      "description": "每轮消息取样尾段字符数"
+    },
+    "recallTopK": {
+      "type": "number",
+      "default": 8,
+      "description": "每轮最多召回条数"
+    },
+    "recallRerankCandidateLimit": {
+      "type": "number",
+      "default": 20,
+      "description": "送进 judge 重排的候选上限；判定答案空间随候选数线性变大"
+    },
+    "recallAntiPatternLimit": {
+      "type": "number",
+      "default": 5,
+      "description": "反向踩坑通道最多注入条数"
+    },
+    "recallPreviewChars": {
+      "type": "number",
+      "default": 600,
+      "description": "候选与命中事实的摘要长度"
+    },
+    "recallTimeoutMs": {
+      "type": "number",
+      "default": 10000,
+      "description": "自动召回单次检索超时毫秒；0 为无限等"
+    },
+    "recallEveryNTurns": {
+      "type": "number",
+      "default": 5,
+      "description": "passiveCadence=every-n-turns 时生效"
+    },
+    "recallMinIntervalMs": {
+      "type": "number",
+      "default": 10000,
+      "description": "两次 recall 的最小间隔毫秒"
+    },
+    "injectTimeoutMs": {
+      "type": "number",
+      "default": 15000,
+      "description": "异步 recall 路径的总超时毫秒，超时放弃本轮注入；0 为无限等"
+    },
+    "autoRecallTypes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "world",
+        "experience",
+        "observation"
+      ],
+      "description": "自动召回的事实类型清单：world | experience | observation"
+    },
+    "recallPreferObservations": {
+      "type": "boolean",
+      "default": true
+    },
+    "recallQueryPreamble": {
+      "type": "string",
+      "default": "omp coding task memory lookup."
+    },
+    "recallAntiPatternGuard": {
+      "type": "boolean",
+      "default": true,
+      "description": "true 时启用反向踩坑熔断通道"
+    },
+    "recallRerankJudge": {
+      "type": "boolean",
+      "default": true,
+      "description": "候选重排时使用 judge 打分；关掉则直接按各库检索得分取前 K 条"
+    },
+    "recallInjectJudge": {
+      "type": "boolean",
+      "default": true,
+      "description": "注入前先判一次 inject_decision；关掉即任何非空召回都注入"
+    },
+    "recallProgrammaticMinSharedTerms": {
+      "type": "number",
+      "default": 0,
+      "description": "无 judge 注入审查时，候选必须与查询共享的实词锚点个数；0 为不过滤"
+    },
+    "recallInjectMinConfidence": {
+      "type": "number",
+      "default": 0.55,
+      "description": "judge 认为该注入的置信度下限；低于它不是改判跳过，而是回落按重排分数决定"
+    },
+    "recallInjectPosition": {
+      "type": "string",
+      "default": "append",
+      "description": "append | prepend；注入消息在待发送序列里的位置"
+    },
+    "persistDisplay": {
+      "type": "boolean",
+      "default": true,
+      "description": "prompt 触发的召回是否作为持久消息留在会话里；false 则只进模型上下文"
+    },
+    "judgeAmbiguousConfidence": {
+      "type": "number",
+      "default": 0.35,
+      "description": "判定答案低于此置信度视为歧义，按 FAILURE_MODES 降级而不是硬猜"
+    },
+    "retryQueueMaxAttempts": {
+      "type": "number",
+      "default": 5,
+      "description": "离线重试上限，超限移入 failed"
+    },
+    "decomposerRole": {
+      "type": "string",
+      "default": "smol",
+      "description": "用于入口长意图解构与切分的 omp 模型角色"
+    },
+    "defaultRole": {
+      "type": "string"
+    },
+    "logLevel": {
+      "type": "string",
+      "default": "info",
+      "description": "debug | info | warn | error"
+    }
+  }
+}

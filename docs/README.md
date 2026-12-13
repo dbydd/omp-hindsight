@@ -1,44 +1,58 @@
 # Hindsight-OMP 技术设计文档
 
-本文档集阐述 `omp-hindsight` 插件的系统架构、意图判定网络、运行时生命周期与工程决策。
+本文档集阐述 `omp-hindsight` 插件在 SPEC_VERSION 3.0.0 下的系统架构、直接路由、原生 task 检索、运行时生命周期与工程约束。
 
 ---
 
-## 核心文档架构
-
-为了避免碎片化阅读，文档集被收敛为 **3 份相互独立、自含且深入的核心技术文档**，辅以机器自动派生的单一真值源（SSOT）参考手册：
+## 文档结构
 
 ```
 docs/
-├── README.md                      # 本文档：全局导航与阅读指南
-├── 01-system-architecture.md      # 第一部分：系统架构与设计全景（核心痛点、端到端交互实例、模块图、四大工程决策）
-├── 02-judge-system.md             # 第二部分：System One 判定系统、参数物化与执行规约（对接 omp 原生 judge、同类聚类两级决策、两阶段参数物化）
-├── 03-runtime-lifecycle.md        # 第三部分：运行时生命周期、自适应 Recall 与高可靠队列（自治工作流动态 Skill 注入、磁盘目录原子重命名队列）
-└── generated/                     # 第四部分：单一真值源（SSOT）自动派生参考
-    ├── operations.md              # 26 个受控动作清单与参数要求
-    ├── config.md                  # 33 个配置项的定义、类型与默认值
-    ├── paths.md                   # 虚拟路径路由表与处理规则
-    ├── invariants.md              # 10 条不可逾越的系统不变量
-    └── runtime.md                 # 队列状态与运行时状态迁移表
+├── README.md                      # 本文档：导航与阅读指南
+├── 01-system-architecture.md      # 系统架构、端到端交互与核心决策
+├── 02-judge-system.md             # 直接规划、legacy judge 车道与提示词包
+├── 03-runtime-lifecycle.md        # 生命周期、原生 task 检索、队列与降级
+└── generated/                     # SSOT 自动派生参考（勿手改）
+    ├── operations.md              # 26 个可执行动作、槽位与返回路由
+    ├── config.md                  # 全部配置键、默认值、取值域与迁移元数据
+    ├── paths.md                   # hindsight:// 路由、别名、查询拼写与可见性
+    ├── invariants.md              # 20 条系统不变量
+    └── runtime.md                 # 工具参数、召回分层、回执、提示、队列与模块
 ```
+
+`generated/` 由 `bun run ssot:gen` 从 `ssot/spec.ts` 派生；`bun run ssot:verify` 做字节级校验。手改生成文件会在门禁中失败。
 
 ---
 
 ## 核心文档导读
 
-1. **[01-system-architecture.md](01-system-architecture.md)（系统架构与设计全景）**：
-   - 普适定位：通用 omp × Hindsight 记忆与知识集成插件，从高标准研究与复杂多代理工程实践中演进而来；
-   - 五大端到端交互实例：虚拟知识阅读、架构决策沉淀、自治编码感知、全虚拟多模态图文闭环（与物理磁盘彻底解耦）、Tern 伴侣窗格静默视觉渲染；
-   - 核心决策：会话流水账归 `history://`，知识归 Hindsight；单工具收敛；HTTP 原生异步与本地离线重试；pathMapping 可选源码绑定；人机（H2M 一跳证据验真与死链审查）与机机（M2M 子代理隐式接力）功效。
-2. **[02-judge-system.md](02-judge-system.md)（System One 判定系统、参数物化与执行规约）**：
-   - 阐述对接 omp 原生 `modelRoles.judge`（System One 模型）的机制；
-   - 说明为什么不存在“首尾效应”，但依然需要“同类聚类分层决策”；
-   - 规范输入状态（State Projection）的高信噪比组装，列出动作族系与细化动作的锐利判据；
-   - 详解两阶段参数物化：模型只标原文指针（span），代码物理切片复制，实现 100% 原始保真与零参数幻觉。
-3. **[03-runtime-lifecycle.md](03-runtime-lifecycle.md)（运行时生命周期、自适应 Recall 与高可靠队列）**：
-   - 三层注入模型与长程自治中的自适应上下文提取：报错优先指纹、行动意图提取、反向踩坑熔断通道（Anti-Pattern Guardrail）与子代理隐式接力；
-   - Hindsight 原生异步提交（HTTP 202）与极简本地离线失败重试队列（`.omp/retry-queue/`）；
-   - Tern 专武联动：图形拓扑与大盘监视分流至伴侣窗格，保持 Agent 会话 Transcript 零上下文噪音；
-   - 系统不变量与失败优雅降级逻辑。
-4. **[generated/](generated/)（SSOT 自动派生参考）**：
-   - 由 `bun ssot/gen.ts` 自动生成的查阅表，保证与代码实现 100% 同步。
+1. **[01-system-architecture.md](01-system-architecture.md)（系统架构与端到端契约）**
+   - 单工具、只读 `hindsight://` 资源树与原生 task 检索链路的三角结构；
+   - 显式召回、压缩前分叉、`agent://` 双向纠偏与原生结果交付；
+   - 为什么默认路径不需要插件 judge、解构器或后台“记忆助手”；
+   - 会话历史归 omp `history://`，提炼后的知识归 Hindsight 的正交分工；
+   - 直接动作、legacy 兼容、写入隔离与离线重试的边界。
+
+2. **[02-judge-system.md](02-judge-system.md)（直接规划与 legacy 车道）**
+   - `routingMode` 三态与显式动作的优先级；
+   - 确定性自然语言解析：规范命令、完整门牌读取、普通沉淀、类型化提示；
+   - legacy judge 只在被显式选择时装载，其题目、状态投影与提示词资源包；
+   - 为什么默认路由零 judge、零解构、零后台模型调用。
+
+3. **[03-runtime-lifecycle.md](03-runtime-lifecycle.md)（运行时生命周期与高可靠队列）**
+   - 默认仅 `post-compaction` 被动检索，在 `session_before_compact` 分叉；`context`/`turn-end` 是显式 opt-in；
+   - owner/generation 门禁、`SessionManager.forkFrom` 会话继承、原生 task 派发；
+   - 工具对等、caller-scoped 库可见性与单一防递归约束；
+   - `programmatic` / `judge` 内联引擎、`custom` 归因投递与失败诊断；
+   - Hindsight 原生异步写入与本地离线重试队列。
+
+4. **[generated/](generated/)（SSOT 自动派生参考）**
+   - 与代码 100% 同步的动作、路由、配置、不变量与运行时表格。
+
+---
+
+## 阅读顺序建议
+
+- 想了解“为什么这样设计”：先读 `01`，再读 `02` 的最后一节与 `03` 的失败模式。
+- 要改代码：先读 `ADAPTER-CONTRACT.md`，再对照 `generated/` 的具体条目。
+- 要调优或迁移旧配置：直接读 `02` 的模式矩阵与 `generated/config.md` 的迁移列。

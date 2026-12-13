@@ -11,10 +11,10 @@
 
 import type { ContentBlock } from "@vectorize-io/hindsight-client";
 import type { DecomposedStep } from "./decomposer.ts";
-import type { ResolvedActionId } from "./judge.ts";
+import type { EngineActionId } from "./direct.ts";
 import { matchPath } from "./paths.ts";
-import { buildRetainPayloadFromStep } from "./payload.ts";
-import type { BankConfig, ObservationScopes, RetainPayloadKind } from "./types.ts";
+import { buildRetainPayloadFromStep, buildTypedRetainPayload, isBlankRetainPayload } from "./payload.ts";
+import type { BankConfig, HindsightToolInput, ObservationScopes, RetainPayloadKind, ToolActionId } from "./types.ts";
 
 // ─────────────────────────────────────────────────────────────
 // 各动作的参数形状（客户端的入参字段）
@@ -89,7 +89,15 @@ export interface DocumentRefParams {
   readonly documentId: string;
 }
 
-/** 动作 → 参数。键集合必须与 `ResolvedActionId` 完全一致（下面的编译期检查）。 */
+export interface ReadParams {
+  /** 已登记的资源门牌；由适配层的资源视图派发。 */
+  readonly target: string;
+}
+
+/**
+ * 动作 → 参数。键集合必须与 `ToolActionId` 完全一致（下面的编译期检查）：
+ * 新增动作先在这里补形状，执行层的 switch 才会跟着要求一个分支。
+ */
 export interface ActionSlots {
   readonly recall: RecallParams;
   readonly reflect: ReflectParams;
@@ -110,14 +118,21 @@ export interface ActionSlots {
   readonly "operation.list": null;
   readonly "operation.get": OperationRefParams;
   readonly "operation.cancel": OperationRefParams;
+  /** `read` 与 meta/noop 的入口形状：适配层派发，执行层不构造 HTTP 参数。 */
+  readonly read: ReadParams;
+  readonly "meta.status": null;
+  readonly "meta.config": null;
+  readonly "meta.banks": null;
+  readonly "meta.queue": null;
+  readonly "meta.help": null;
   readonly nothing: null;
 }
 
-type MissingActionSlots = Exclude<ResolvedActionId, keyof ActionSlots>;
+type MissingActionSlots = Exclude<ToolActionId, keyof ActionSlots>;
 const SLOTS_ARE_TOTAL: MissingActionSlots extends never ? true : false = true;
 void SLOTS_ARE_TOTAL;
 
-export type ActionParams = ActionSlots[ResolvedActionId];
+export type ActionParams = ActionSlots[ToolActionId];
 
 export type SlotAssembly =
   | { readonly status: "ready"; readonly params: ActionParams }
@@ -126,7 +141,16 @@ export type SlotAssembly =
       /** 缺的槽位名，执行层直接写进提示。 */
       readonly missing: readonly string[];
       readonly reason: string;
+      /** 直接路径能把「歧义」与「缺参」分开：前者在付出任何副作用之前就该拒绝。 */
+      readonly hintScenario?: SlotHintScenario;
     };
+
+export type SlotHintScenario =
+  | "unresolved_intent"
+  | "ambiguous_bank"
+  | "ambiguous_target"
+  | "not_found"
+  | "readonly_subagent_guard";
 
 // ─────────────────────────────────────────────────────────────
 // 槽位提取器（第一阶段：只给字符区间）
@@ -154,7 +178,12 @@ export type PayloadLoad =
       readonly content: string | ContentBlock[];
       readonly payloadKind: RetainPayloadKind;
     }
-  | { readonly status: "incomplete"; readonly missing: readonly string[]; readonly reason: string };
+  | {
+      readonly status: "incomplete";
+      readonly missing: readonly string[];
+      readonly reason: string;
+      readonly hintScenario?: SlotHintScenario;
+    };
 
 /**
  * 载荷加载端口：默认实现按魔数解析 file/payload，测试与微调可整体替换。
@@ -217,7 +246,7 @@ function stripBankTokens(text: string, bank: BankConfig | undefined): string {
 // ─────────────────────────────────────────────────────────────
 
 export async function assembleSlots(
-  action: ResolvedActionId,
+  action: EngineActionId,
   step: DecomposedStep,
   extractionPort?: SlotExtractionPort,
   bank?: BankConfig,
@@ -288,15 +317,338 @@ export async function assembleSlots(
       }, "operation_id");
       return operation.status === "incomplete" ? operation : ready({ operationId: operation.id });
     }
+
+    default: {
+      // 适配层动作（read/meta）没有 HTTP 槽位；走到这里说明调用方排错了派发层。
+      const unhandled: never = action;
+      throw new Error(`assembleSlots 不处理适配层动作 ${String(unhandled)}`);
+    }
   }
+}
+
+// ─────────────────────────────────────────────────────────────
+// 显式动作的参数物化
+//   字段就是调用方点名给出的槽位：不做名称/正文抽取，也不做任何猜测。唯一允许的
+//   兜底是「已存在实体的名称 → id」；解析不到或与 id 冲突时在副作用之前拒绝。
+// ─────────────────────────────────────────────────────────────
+
+/** 显式动作可用的字段；每个动作只读自己那几项，其余为 undefined。 */
+export interface DirectSlotFields {
+  readonly query?: string;
+  readonly id?: string;
+  readonly lookupName?: string;
+  readonly name?: string;
+  readonly sourceQuery?: string;
+  readonly parentId?: string | null;
+  readonly tags?: readonly string[];
+  readonly refresh?: boolean;
+  readonly content?: string;
+  readonly file?: string;
+}
+
+export interface DirectSlotOptions {
+  readonly target: string | null;
+  readonly nameLookup?: NameLookupPort;
+  /** 测试与微调可整体替换载荷读取；缺省按文件魔数/文本解析。 */
+  readonly payloadLoader?: PayloadLoader;
+}
+
+/**
+ * Wire 字段的一次性读取：显式动作的字段在联合类型里分布在不同成员上，这里按运行时
+ * 值取出，非法类型一律当成「没给」，随后由各动作的物化函数报缺参。
+ */
+export function directSlotFields(input: HindsightToolInput): DirectSlotFields {
+  const record: Readonly<Record<string, unknown>> = input as unknown as Readonly<Record<string, unknown>>;
+  const parentId = record.parentId;
+  return {
+    ...(typeof record.query === "string" ? { query: record.query } : {}),
+    ...(typeof record.id === "string" ? { id: record.id } : {}),
+    ...(typeof record.lookupName === "string" ? { lookupName: record.lookupName } : {}),
+    ...(typeof record.name === "string" ? { name: record.name } : {}),
+    ...(typeof record.sourceQuery === "string" ? { sourceQuery: record.sourceQuery } : {}),
+    ...(parentId === null
+      ? { parentId: null }
+      : typeof parentId === "string"
+        ? { parentId: parentId.trim().length === 0 ? null : parentId }
+        : {}),
+    ...(Array.isArray(record.tags) ? { tags: record.tags.filter((tag): tag is string => typeof tag === "string") } : {}),
+    ...(typeof record.refresh === "boolean" ? { refresh: record.refresh } : {}),
+    ...(typeof record.content === "string" ? { content: record.content } : {}),
+    ...(typeof record.file === "string" ? { file: record.file } : {}),
+  };
+}
+
+export async function assembleDirectSlots(
+  action: ToolActionId,
+  fields: DirectSlotFields,
+  bank: BankConfig | null,
+  options: DirectSlotOptions,
+): Promise<SlotAssembly> {
+  const target = readTarget(options.target);
+
+  switch (action) {
+    case "nothing":
+    case "knowledge_base.tree":
+    case "mental_model.list":
+    case "operation.list":
+      return ready(null);
+
+    case "recall": {
+      const query = readString(fields.query);
+      if (query === null) {
+        return incomplete(["query"], "显式 recall 需要非空 query", "unresolved_intent");
+      }
+      return ready({ query, maxTokens: bank?.recall.maxTokens ?? null });
+    }
+
+    case "reflect":
+    case "knowledge_base.search": {
+      const query = readString(fields.query);
+      return query === null
+        ? incomplete(["query"], `显式 ${action} 需要非空 query`, "unresolved_intent")
+        : ready({ query });
+    }
+
+    case "retain":
+      return await directRetainSlots(fields, target, bank, options.payloadLoader);
+
+    case "document.delete": {
+      const documentId = readString(fields.id) ?? readString(target?.params.doc);
+      return documentId === null
+        ? incomplete(["document_id"], "没有给出要删除的文档 id", "ambiguous_target")
+        : ready({ documentId });
+    }
+
+    case "knowledge_base.get":
+    case "knowledge_base.page_delete": {
+      const page = await directEntityId(fields, target, bank, options.nameLookup, PAGE_ENTITY);
+      return page.status === "incomplete" ? page : ready({ pageId: page.id });
+    }
+
+    case "knowledge_base.page_create": {
+      if (bank === null) return incomplete(["bank"], "没有确定的知识库", "ambiguous_bank");
+      const name = readString(fields.name);
+      const sourceQuery = readString(fields.sourceQuery);
+      if (name === null || sourceQuery === null) {
+        return incomplete(["name", "sourceQuery"], "创建知识页需要 name 与 sourceQuery", "unresolved_intent");
+      }
+      return ready({
+        name,
+        sourceQuery,
+        parentId: fields.parentId === undefined ? null : fields.parentId,
+        tags: fields.tags === undefined ? [] : [...fields.tags],
+      });
+    }
+
+    case "knowledge_base.page_update": {
+      const node = await directEntityId(fields, target, bank, options.nameLookup, UPDATE_NODE_ENTITY);
+      if (node.status === "incomplete") return node;
+      return ready({
+        nodeId: node.id,
+        name: readString(fields.name),
+        sourceQuery: readString(fields.sourceQuery),
+        // 省略与 null 是两种语义：省略不改归属，null 移到根。
+        parentId: fields.parentId,
+        tags: fields.tags === undefined ? null : [...fields.tags],
+        refresh: fields.refresh === true,
+      });
+    }
+
+    case "knowledge_base.folder_create": {
+      const name = readString(fields.name);
+      return name === null
+        ? incomplete(["name"], "创建文件夹需要 name", "unresolved_intent")
+        : ready({ name, parentId: fields.parentId === undefined ? null : fields.parentId });
+    }
+
+    case "mental_model.get":
+    case "mental_model.refresh":
+    case "mental_model.delete": {
+      const model = await directEntityId(fields, target, bank, options.nameLookup, MODEL_ENTITY);
+      return model.status === "incomplete" ? model : ready({ mentalModelId: model.id });
+    }
+
+    case "mental_model.create": {
+      if (bank === null) return incomplete(["bank"], "没有确定的知识库", "ambiguous_bank");
+      const name = readString(fields.name);
+      const sourceQuery = readString(fields.sourceQuery);
+      if (name === null || sourceQuery === null) {
+        return incomplete(["name", "sourceQuery"], "创建心智模型需要 name 与 sourceQuery", "unresolved_intent");
+      }
+      return ready({ name, sourceQuery, tags: fields.tags === undefined ? [] : [...fields.tags] });
+    }
+
+    case "operation.get":
+    case "operation.cancel": {
+      const operationId = readString(fields.id) ?? readString(target?.params.id);
+      return operationId === null
+        ? incomplete(["operation_id"], `显式 ${action} 需要操作 id`, "ambiguous_target")
+        : ready({ operationId });
+    }
+
+    case "read": {
+      const raw = options.target === null ? null : readString(options.target);
+      return raw === null
+        ? incomplete(["target"], "read 需要一个已登记的资源门牌", "ambiguous_target")
+        : ready({ target: raw });
+    }
+
+    case "meta.status":
+    case "meta.config":
+    case "meta.banks":
+    case "meta.queue":
+    case "meta.help":
+      return ready(null);
+  }
+}
+
+async function directRetainSlots(
+  fields: DirectSlotFields,
+  target: TargetView | null,
+  bank: BankConfig | null,
+  payloadLoader: PayloadLoader | undefined,
+): Promise<SlotAssembly> {
+  if (bank === null) return incomplete(["bank"], "没有确定可写入的记忆库", "ambiguous_bank");
+  const hasContent = fields.content !== undefined;
+  const hasFile = fields.file !== undefined;
+  if (hasContent === hasFile) {
+    return incomplete(
+      ["content"],
+      "显式 retain 的 content 与 file 必须恰好给一个：两个都给或都不给都不是一次确定的写入",
+      "unresolved_intent",
+    );
+  }
+
+  const step: DecomposedStep = {
+    command: "",
+    payload: fields.content ?? null,
+    file: fields.file ?? null,
+    target: null,
+  };
+  const payload: PayloadLoad =
+    payloadLoader === undefined
+      ? await loadTypedPayload(fields, bank)
+      : await payloadLoader(step, bank);
+  if (payload.status === "incomplete") return payload;
+  if (isBlankRetainPayload(payload.content)) {
+    return incomplete(["content"], "retain 的正文为空：空写入只会生成 0 单元的脏文档", "unresolved_intent");
+  }
+  if (isRetainScaffold(payload.content, bank)) {
+    return incomplete(
+      ["content"],
+      "这段正文只是操作话术（如「把这篇论文收进 vault」），不是要沉淀的内容；请把真正的正文放进 content 或用 file 指向本地文件",
+      "unresolved_intent",
+    );
+  }
+
+  let tags = [...bank.retain.constantTags];
+  if (typeof payload.content === "string") tags = extractTagsFromFrontmatter(payload.content, tags);
+  for (const tag of fields.tags ?? []) {
+    if (!tags.includes(tag)) tags.push(tag);
+  }
+
+  return ready({
+    content: payload.content,
+    payloadKind: payload.payloadKind,
+    context: null,
+    documentId: readString(fields.id) ?? readString(target?.params.doc),
+    tags,
+    observationScopes: bank.retain.scopes,
+  });
+}
+
+async function loadTypedPayload(fields: DirectSlotFields, bank: BankConfig): Promise<PayloadLoad> {
+  try {
+    const payload = await buildTypedRetainPayload({ content: fields.content, file: fields.file }, bank.id);
+    if (payload === null) {
+      return { status: "incomplete", missing: ["content"], reason: "没有正文来源", hintScenario: "unresolved_intent" };
+    }
+    return { status: "ok", content: payload.content, payloadKind: payload.payloadKind };
+  } catch (error) {
+    return {
+      status: "incomplete",
+      missing: ["content"],
+      reason: error instanceof Error ? error.message : String(error),
+      hintScenario: "unresolved_intent",
+    };
+  }
+}
+
+/**
+ * 已存在实体的 id 解析：`id` → target 叶子 → `lookupName`。
+ * 同时给 id 与 lookupName 时，名称必须解析到同一个 id，否则是冲突而不是猜测。
+ */
+async function directEntityId(
+  fields: DirectSlotFields,
+  target: TargetView | null,
+  bank: BankConfig | null,
+  nameLookup: NameLookupPort | undefined,
+  spec: EntitySpec,
+): Promise<IdResolution> {
+  const fromId = readString(fields.id);
+  const fromTarget = readString(target?.params.id);
+  const lookup = readString(fields.lookupName);
+
+  if (fromId !== null && lookup !== null) {
+    const resolved = await resolveLookup(lookup, spec, bank, nameLookup);
+    if (resolved.status === "ok" && resolved.id !== fromId) {
+      return {
+        status: "incomplete",
+        missing: ["id", "lookupName"],
+        reason: `id「${fromId}」与名称「${lookup}」解析出的「${resolved.id}」不是同一个${spec.label}`,
+        hintScenario: "ambiguous_target",
+      };
+    }
+    if (resolved.status === "incomplete" && resolved.hintScenario === "not_found") return resolved;
+  }
+
+  if (fromId !== null) return { status: "ok", id: fromId };
+  if (fromTarget !== null) return { status: "ok", id: fromTarget };
+  if (lookup !== null) return await resolveLookup(lookup, spec, bank, nameLookup);
+
+  return {
+    status: "incomplete",
+    missing: [spec.slot],
+    reason: `没有给出 ${spec.label} id，也没有点名唯一名称`,
+    hintScenario: "ambiguous_target",
+  };
+}
+
+async function resolveLookup(
+  lookup: string,
+  spec: EntitySpec,
+  bank: BankConfig | null,
+  nameLookup: NameLookupPort | undefined,
+): Promise<IdResolution> {
+  if (bank === null || nameLookup === undefined) {
+    return {
+      status: "incomplete",
+      missing: [spec.slot],
+      reason: `给了${spec.label}名称「${lookup}」，但当前没有按名称解析的通道；请改给 ${spec.slot} 或 target 门牌`,
+      hintScenario: "unresolved_intent",
+    };
+  }
+  const id =
+    spec.kind === "page"
+      ? await nameLookup.resolveKnowledgePageId(bank.bankId, lookup)
+      : await nameLookup.resolveMentalModelId(bank.bankId, lookup);
+  if (id === null) {
+    return {
+      status: "incomplete",
+      missing: [spec.slot],
+      reason: `没有找到名为「${lookup}」的${spec.label}`,
+      hintScenario: "not_found",
+    };
+  }
+  return { status: "ok", id };
 }
 
 function ready(params: ActionParams): SlotAssembly {
   return { status: "ready", params };
 }
 
-function incomplete(missing: readonly string[], reason: string): SlotAssembly {
-  return { status: "incomplete", missing, reason };
+function incomplete(missing: readonly string[], reason: string, hintScenario?: SlotHintScenario): SlotAssembly {
+  return { status: "incomplete", missing, reason, ...(hintScenario === undefined ? {} : { hintScenario }) };
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -750,7 +1102,12 @@ async function mentalModelCreateSlots(
 
 type IdResolution =
   | { readonly status: "ok"; readonly id: string }
-  | { readonly status: "incomplete"; readonly missing: readonly string[]; readonly reason: string };
+  | {
+      readonly status: "incomplete";
+      readonly missing: readonly string[];
+      readonly reason: string;
+      readonly hintScenario?: SlotHintScenario;
+    };
 
 async function idFromTargetOrCommand(
   fromTarget: string | undefined,

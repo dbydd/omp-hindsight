@@ -30,6 +30,8 @@ const pipelineConfig = ((): HindsightConfig => {
   const parsed = parseConfig(
     {
       baseUrl: BASE_URL,
+      // 这条链路验证的是 opt-in 的 legacy judge 路径：默认 direct 路由另有覆盖。
+      routingMode: "judge",
       banks: [
         {
           id: "core-test",

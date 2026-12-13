@@ -205,6 +205,33 @@ export function buildPath(pattern: string, params: Readonly<Record<string, strin
   return `${SCHEME}${segments.join("/")}` as InternalPath;
 }
 
+export type ResourceQuery = Readonly<Record<string, string | number | boolean | null | undefined>>;
+
+/**
+ * 在已登记路由上追加查询串：路径段仍由 `buildPath` 负责编码，查询键值交给
+ * `URLSearchParams` 统一转义，空值（undefined/null/空串）不写入。
+ *
+ * 生成的链接必须能被 `matchPath` 原样认回路由；召回/分页/过滤链接都走这里，
+ * 不在视图或渲染里手拼 `${path}?${query}`。
+ */
+export function buildUrl(
+  pattern: string,
+  params: Readonly<Record<string, string>>,
+  query?: ResourceQuery,
+): InternalPath {
+  const path = buildPath(pattern, params);
+  if (query === undefined) return path;
+  const search = new URLSearchParams();
+  for (const [name, value] of Object.entries(query)) {
+    if (value === undefined || value === null) continue;
+    const text = String(value);
+    if (text.length === 0) continue;
+    search.set(name, text);
+  }
+  const suffix = search.toString();
+  return (suffix.length === 0 ? path : `${path}?${suffix}`) as InternalPath;
+}
+
 /**
  * 文档 id → 本地物理文件。命中某个 `pathMapping.stripPrefix` 才算映射成功；
  * 结果为 null 表示这份文档在本地没有对应文件（叶只渲染库内信息）。

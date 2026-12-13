@@ -1,12 +1,12 @@
 /**
- * UI 装配：状态条、控制台 Sheet 与 `hindsight.recall` 卡片的注册入口。
+ * UI 装配：状态条、控制台 Sheet 与 `hindsight.recall` / `hindsight.recall.handle` 卡片的注册入口。
  *
  * UI 不自己造运行时：保存配置与重发队列都要动会话级单例，所以这两件事由入口注入
  * （`SheetHost`），依赖方向保持 entry → adapter → core。
  */
 
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import { RECALL_MESSAGE_TYPE } from "../recall.ts";
+import { RECALL_HANDLE_MESSAGE_TYPE, RECALL_MESSAGE_TYPE } from "../recall.ts";
 import { renderRecallMessage } from "./message.ts";
 import { openHindsightSheet, type SheetHost, type SheetTab } from "./sheet.ts";
 
@@ -18,6 +18,7 @@ export { buildRecallMessageNode, renderRecallMessage } from "./message.ts";
 /** 注入消息走自定义消息通道（role "custom"），与用户 prompt 物理分离。 */
 export function registerMessageRenderer(pi: ExtensionAPI): void {
   pi.registerMessageRenderer(RECALL_MESSAGE_TYPE, renderRecallMessage);
+  pi.registerMessageRenderer(RECALL_HANDLE_MESSAGE_TYPE, renderRecallMessage);
 }
 
 export function registerUi(pi: ExtensionAPI, host: SheetHost): void {

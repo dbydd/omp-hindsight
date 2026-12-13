@@ -8,40 +8,54 @@
  * 派生关系见 `ssot/README.md`。不变量见本文件 INVARIANTS。
  */
 
-export const SPEC_VERSION = "1.0.0";
+export const SPEC_VERSION = "3.0.0";
 
 // ─────────────────────────────────────────────────────────────
 // 1. 工具参数与操作目录
 // ─────────────────────────────────────────────────────────────
 
 export interface ToolParamSpec {
-  readonly type: "string" | "number" | "boolean";
+  readonly type: "string" | "number" | "boolean" | "string[]" | "string|null";
+  /** Required on the legacy branch, or on every explicit action when true. */
   readonly required: boolean;
   readonly description: string;
 }
 
-/** 单工具严格钉死的 4 个输入参数，杜绝宽泛 meta 膨胀。 */
+/** The finite provider wire shape. Action-specific applicability lives in TOOL_ACTIONS. */
 export const TOOL_PARAMETERS: Readonly<Record<string, ToolParamSpec>> = {
+  action: {
+    type: "string",
+    required: false,
+    description: "Canonical explicit action ID. When supplied, it takes precedence over intent.",
+  },
   intent: {
     type: "string",
-    required: true,
-    description: "简短操作意图（供 System One 模型进行毫秒级判定）",
+    required: false,
+    description: "Legacy natural-language intent; required only when action is omitted.",
   },
   content: {
     type: "string",
     required: false,
-    description: "可选大段文本正文（与 intent 隔离，不传给判定模型，避免 Token 浪费与注意力污染）",
+    description: "Optional large text body; isolated from legacy classification.",
   },
   file: {
     type: "string",
     required: false,
-    description: "可选本地文件相对路径指针（插件直接读取物理文件，零 Token 损耗）",
+    description: "Optional local file path read directly by the plugin.",
   },
   target: {
     type: "string",
     required: false,
-    description: "可选显式目标虚拟路径（如 hindsight://vault/pages/xxx）或 Bank ID",
+    description: "Optional bank short name or registered hindsight:// target.",
   },
+  query: { type: "string", required: false, description: "Nonblank retrieval or synthesis query." },
+  id: { type: "string", required: false, description: "Document, node, model, or operation ID." },
+  lookupName: { type: "string", required: false, description: "Exact current node name within the selected bank." },
+  name: { type: "string", required: false, description: "New page, folder, or mental-model name." },
+  sourceQuery: { type: "string", required: false, description: "Source query used to create or refresh an entity." },
+  parentId: { type: "string|null", required: false, description: "Parent node ID; null moves a page to root. Omission leaves it unchanged." },
+  tags: { type: "string[]", required: false, description: "Tags; an explicit empty array clears tags." },
+  refresh: { type: "boolean", required: false, description: "Refresh the backing model after patching a knowledge page." },
 } as const;
 
 // ─────────────────────────────────────────────────────────────
@@ -66,6 +80,168 @@ export const OPERATION_IDS = [
 ] as const;
 
 export type OperationId = (typeof OPERATION_IDS)[number];
+
+// ─────────────────────────────────────────────────────────────
+// 1.2 Executable actions: the single identity for routing and execution
+// ─────────────────────────────────────────────────────────────
+
+export type ToolDisposition = "http" | "recall" | "meta" | "url" | "noop";
+
+export interface ToolFieldSpec {
+  readonly type: ToolParamSpec["type"];
+  readonly required?: boolean;
+  readonly description?: string;
+}
+
+export interface ToolActionSpec {
+  readonly effect: "read" | "write";
+  readonly disposition: ToolDisposition;
+  readonly target: "bank" | "plugin" | "none";
+  readonly fields: Readonly<Record<string, ToolFieldSpec>>;
+  /** Every group requires at least one member; retain's alternatives are XOR. */
+  readonly requiredAlternatives?: readonly (readonly string[])[];
+  readonly returns: readonly string[];
+  readonly summary: string;
+}
+
+const TOOL_ACTIONS_LITERAL = {
+  recall: {
+    effect: "read", disposition: "recall", target: "bank",
+    fields: { query: { type: "string", required: true } },
+    returns: [":bank/facts/:id", ":bank/chunks/:id"], summary: "Federated evidence retrieval.",
+  },
+  reflect: {
+    effect: "read", disposition: "http", target: "bank",
+    fields: { query: { type: "string", required: true } },
+    returns: [":bank/facts/:id"], summary: "Synthesize an answer with fact links.",
+  },
+  "knowledge_base.search": {
+    effect: "read", disposition: "http", target: "bank",
+    fields: { query: { type: "string", required: true } },
+    returns: [":bank/knowledge-base/pages/:id"], summary: "Search knowledge-base pages.",
+  },
+  retain: {
+    effect: "write", disposition: "http", target: "bank",
+    fields: { content: { type: "string" }, file: { type: "string" }, id: { type: "string" }, tags: { type: "string[]" } },
+    requiredAlternatives: [["content", "file"]],
+    returns: [":bank/documents/:doc", ":bank/operations/:id"], summary: "Retain exactly one typed payload source.",
+  },
+  "document.delete": {
+    effect: "write", disposition: "http", target: "bank",
+    fields: { id: { type: "string" } }, requiredAlternatives: [["id", "target"]],
+    returns: [":bank/documents"], summary: "Delete a document by ID or document leaf.",
+  },
+  "knowledge_base.tree": {
+    effect: "read", disposition: "http", target: "bank", fields: {},
+    returns: [":bank/knowledge-base"], summary: "Read a bank's knowledge-base tree.",
+  },
+  "mental_model.list": {
+    effect: "read", disposition: "http", target: "bank", fields: {},
+    returns: [":bank/mental-models"], summary: "List user-visible mental models.",
+  },
+  "operation.list": {
+    effect: "read", disposition: "http", target: "bank", fields: {},
+    returns: [":bank/operations"], summary: "List bank operations.",
+  },
+  "knowledge_base.get": {
+    effect: "read", disposition: "http", target: "bank",
+    fields: { id: { type: "string" }, lookupName: { type: "string" } },
+    requiredAlternatives: [["id", "lookupName", "target"]],
+    returns: [":bank/knowledge-base/pages/:id"], summary: "Read a knowledge page.",
+  },
+  "knowledge_base.page_delete": {
+    effect: "write", disposition: "http", target: "bank",
+    fields: { id: { type: "string" }, lookupName: { type: "string" } },
+    requiredAlternatives: [["id", "lookupName", "target"]],
+    returns: [":bank/knowledge-base"], summary: "Delete a knowledge page.",
+  },
+  "knowledge_base.page_create": {
+    effect: "write", disposition: "http", target: "bank",
+    fields: { name: { type: "string", required: true }, sourceQuery: { type: "string", required: true }, parentId: { type: "string|null" }, tags: { type: "string[]" } },
+    returns: [":bank/knowledge-base/pages/:id", ":bank/operations/:id"], summary: "Create a knowledge page and optional build operation.",
+  },
+  "knowledge_base.folder_create": {
+    effect: "write", disposition: "http", target: "bank",
+    fields: { name: { type: "string", required: true }, parentId: { type: "string|null" } },
+    returns: [":bank/knowledge-base"], summary: "Create a knowledge-base folder.",
+  },
+  "knowledge_base.page_update": {
+    effect: "write", disposition: "http", target: "bank",
+    fields: { id: { type: "string" }, lookupName: { type: "string" }, name: { type: "string" }, sourceQuery: { type: "string" }, parentId: { type: "string|null" }, tags: { type: "string[]" }, refresh: { type: "boolean" } },
+    requiredAlternatives: [["id", "lookupName", "target"], ["name", "sourceQuery", "parentId", "tags", "refresh"]],
+    returns: [":bank/knowledge-base/pages/:id", ":bank/operations/:id"], summary: "Patch an existing page; refresh-only is valid.",
+  },
+  "mental_model.get": {
+    effect: "read", disposition: "http", target: "bank",
+    fields: { id: { type: "string" }, lookupName: { type: "string" } },
+    requiredAlternatives: [["id", "lookupName", "target"]],
+    returns: [":bank/mental-models/:id"], summary: "Read a mental model.",
+  },
+  "mental_model.refresh": {
+    effect: "write", disposition: "http", target: "bank",
+    fields: { id: { type: "string" }, lookupName: { type: "string" } },
+    requiredAlternatives: [["id", "lookupName", "target"]],
+    returns: [":bank/mental-models/:id", ":bank/operations/:id"], summary: "Refresh a mental model.",
+  },
+  "mental_model.delete": {
+    effect: "write", disposition: "http", target: "bank",
+    fields: { id: { type: "string" }, lookupName: { type: "string" } },
+    requiredAlternatives: [["id", "lookupName", "target"]],
+    returns: [":bank/mental-models"], summary: "Delete a mental model.",
+  },
+  "mental_model.create": {
+    effect: "write", disposition: "http", target: "bank",
+    fields: { name: { type: "string", required: true }, sourceQuery: { type: "string", required: true }, tags: { type: "string[]" } },
+    returns: [":bank/mental-models/:id", ":bank/operations/:id"], summary: "Create a mental model.",
+  },
+  "operation.get": {
+    effect: "read", disposition: "http", target: "bank",
+    fields: { id: { type: "string" } }, requiredAlternatives: [["id", "target"]],
+    returns: [":bank/operations/:id"], summary: "Read an operation.",
+  },
+  "operation.cancel": {
+    effect: "write", disposition: "http", target: "bank",
+    fields: { id: { type: "string" } }, requiredAlternatives: [["id", "target"]],
+    returns: [":bank/operations/:id", ":bank/documents"], summary: "Cancel an operation, including completed-retain rollback semantics.",
+  },
+  read: {
+    effect: "read", disposition: "url", target: "bank",
+    fields: { target: { type: "string", required: true } }, requiredAlternatives: [["target"]], returns: [":bank"],
+    summary: "Read any registered hindsight:// resource as the caller.",
+  },
+  "meta.status": { effect: "read", disposition: "meta", target: "plugin", fields: {}, returns: ["plugin/status.json"], summary: "Cached runtime status; no HTTP." },
+  "meta.config": { effect: "read", disposition: "meta", target: "plugin", fields: {}, returns: ["plugin/config"], summary: "Masked configuration; no HTTP." },
+  "meta.banks": { effect: "read", disposition: "meta", target: "plugin", fields: {}, returns: [""], summary: "Configured accessible bank inventory." },
+  "meta.queue": { effect: "read", disposition: "meta", target: "plugin", fields: {}, returns: ["queue"], summary: "Local retry queue." },
+  "meta.help": { effect: "read", disposition: "meta", target: "plugin", fields: {}, returns: ["plugin/operations"], summary: "Generated usage guidance." },
+  nothing: { effect: "read", disposition: "noop", target: "none", fields: {}, returns: [], summary: "Explicit no-op." },
+} as const satisfies Record<string, ToolActionSpec>;
+
+export const TOOL_ACTIONS: Readonly<Record<string, ToolActionSpec>> = TOOL_ACTIONS_LITERAL;
+export type ToolActionId = keyof typeof TOOL_ACTIONS_LITERAL;
+export type HttpActionId = { [K in ToolActionId]: (typeof TOOL_ACTIONS_LITERAL)[K]["disposition"] extends "http" ? K : never }[ToolActionId];
+export type RecallActionId = { [K in ToolActionId]: (typeof TOOL_ACTIONS_LITERAL)[K]["disposition"] extends "recall" ? K : never }[ToolActionId];
+export type MetaActionId = { [K in ToolActionId]: (typeof TOOL_ACTIONS_LITERAL)[K]["disposition"] extends "meta" ? K : never }[ToolActionId];
+export type UrlActionId = { [K in ToolActionId]: (typeof TOOL_ACTIONS_LITERAL)[K]["disposition"] extends "url" ? K : never }[ToolActionId];
+export type NoopActionId = { [K in ToolActionId]: (typeof TOOL_ACTIONS_LITERAL)[K]["disposition"] extends "noop" ? K : never }[ToolActionId];
+export type WriteActionId = { [K in ToolActionId]: (typeof TOOL_ACTIONS_LITERAL)[K]["effect"] extends "write" ? K : never }[ToolActionId];
+
+/** Strict field types, including required source XOR and at-least-one update patches. */
+type ActionSpec<K extends ToolActionId> = (typeof TOOL_ACTIONS_LITERAL)[K];
+type ActionFields<K extends ToolActionId> = ActionSpec<K>["fields"];
+export type ActionInputFields = {
+  readonly [K in ToolActionId]: {
+    readonly [F in keyof ActionFields<K>]?: ToolFieldValue<ActionFields<K>[F]>;
+  } & RequiredGroupsFor<K>;
+};
+type RequiredGroupsFor<K extends ToolActionId> = ActionSpec<K> extends { readonly requiredAlternatives: infer G extends readonly (readonly string[])[] } ? RequiredGroups<G> : unknown;
+export type ToolFieldValue<T> = T extends { readonly type: "string[]" } ? readonly string[]
+  : T extends { readonly type: "string|null" } ? string | null
+  : T extends { readonly type: "string" } ? string
+  : T extends { readonly type: "boolean" } ? boolean : number;
+type RequiredGroups<G extends readonly (readonly string[])[]> = G extends readonly [infer H extends readonly string[], ...infer T extends readonly (readonly string[])[]]
+  ? RequiredOne<H> & RequiredGroups<T> : unknown;
+type RequiredOne<A extends readonly string[]> = { readonly [K in A[number]]: unknown }[A[number]];
 
 export interface OperationSpec {
   /** 写操作，需要 exec 审批，且子代理一律拒绝。 */
@@ -191,9 +367,19 @@ export interface PathRoute {
   readonly endpoint: string | null;
   /** 谁能看到：main 会话专属的运维视图标 main。 */
   readonly scope: "all" | "main";
+  readonly special?: boolean;
+  readonly availability?: "available" | "alias" | "guidance" | "gap";
+  readonly querySpellings?: readonly string[];
+  readonly aliases?: readonly string[];
 }
 
 const PATH_ROUTES_LITERAL = [
+  { pattern: "plugin/queue", backing: "dir", immutable: false, endpoint: null, scope: "main", special: true, availability: "alias", aliases: ["queue"] },
+  { pattern: "plugin/queue/:id", backing: "leaf", immutable: false, endpoint: null, scope: "main", special: true, availability: "alias", aliases: ["queue/:id"] },
+  { pattern: "plugin/status.json", backing: "leaf", immutable: false, endpoint: null, scope: "main", special: true },
+  { pattern: ":bank/attachments", backing: "dir", immutable: false, endpoint: null, scope: "all", availability: "guidance" },
+  { pattern: ":bank/kb", backing: "dir", immutable: false, endpoint: "/banks/:bank/knowledge-base/tree", scope: "all", availability: "alias", aliases: [":bank/knowledge-base"] },
+  { pattern: ":bank/recall", backing: "dir", immutable: false, endpoint: "/banks/:bank/memories/recall", scope: "all", availability: "alias", querySpellings: ["q", "query"], aliases: [":bank/facts?q="] },
   { pattern: "",                          backing: "dir",  immutable: false, endpoint: "/banks",                        scope: "all" },
   { pattern: ":bank",                     backing: "dir",  immutable: false, endpoint: null,                           scope: "all" },
   { pattern: ":bank/documents",           backing: "dir",  immutable: false, endpoint: "/banks/:bank/documents",         scope: "all" },
@@ -202,7 +388,7 @@ const PATH_ROUTES_LITERAL = [
   { pattern: ":bank/documents/:doc/chunks/:n", backing: "leaf", immutable: true, endpoint: "/banks/:bank/documents/:doc/chunks", scope: "all", greedy: ["doc"] },
   { pattern: ":bank/chunks/:id",          backing: "leaf", immutable: true,  endpoint: "/chunks/:id",                    scope: "all" },
   { pattern: ":bank/facts",               backing: "dir",  immutable: false, endpoint: "/banks/:bank/memories/list",     scope: "all" },
-  { pattern: ":bank/facts/:id",           backing: "leaf", immutable: true,  endpoint: "/banks/:bank/memories/:id",      scope: "all" },
+  { pattern: ":bank/facts/:id",           backing: "leaf", immutable: false, endpoint: "/banks/:bank/memories/:id",      scope: "all" },
   { pattern: ":bank/observations",        backing: "dir",  immutable: false, endpoint: "/banks/:bank/memories/recall",   scope: "all" },
   { pattern: ":bank/observations/scopes", backing: "leaf", immutable: true,  endpoint: "/banks/:bank/observations/scopes", scope: "all" },
   { pattern: ":bank/entities",            backing: "dir",  immutable: false, endpoint: "/banks/:bank/entities",          scope: "all" },
@@ -224,9 +410,20 @@ const PATH_ROUTES_LITERAL = [
   { pattern: "plugin/operations",         backing: "dir",  immutable: false, endpoint: null,                           scope: "main" },
   { pattern: "plugin/operations/:seq",    backing: "leaf", immutable: true,  endpoint: null,                           scope: "main" },
   { pattern: "plugin/config",             backing: "leaf", immutable: false, endpoint: null,                           scope: "main" },
+  { pattern: ":bank/mental-models/index", backing: "leaf", immutable: false, endpoint: null, scope: "all", availability: "gap" },
 ] as const satisfies readonly PathRoute[];
 
 export const PATH_ROUTES: readonly PathRoute[] = PATH_ROUTES_LITERAL;
+
+/** Documented addresses with no working backing endpoint; never invent server routes. */
+export const KNOWN_GAPS = [":bank/mental-models/index"] as const;
+
+export const RESOURCE_CAPABILITIES = [
+  { name: "document", route: ":bank/documents/:doc" },
+  { name: "entities", route: ":bank/entities" },
+  { name: "bank", route: ":bank" },
+  { name: "attachment", route: ":bank/attachments/:id" },
+] as const;
 
 /**
  * `hindsight://banks/<bank>/...` 与 `hindsight://vaults/<bank>/...` 解析时等价于
@@ -243,85 +440,112 @@ export const PATH_PREFIX_ALIASES = ["banks", "vaults"] as const;
 export const CONFIG_SCOPES = ["global", "bank", "pathMapping"] as const;
 export type ConfigScope = (typeof CONFIG_SCOPES)[number];
 
+export const CONFIG_SECTIONS = ["core", "recall", "bank", "advanced", "legacy"] as const;
+export type ConfigSection = (typeof CONFIG_SECTIONS)[number];
+
 export interface ConfigKeySpec {
   readonly scope: ConfigScope;
+  readonly section: ConfigSection;
   readonly type: "string" | "number" | "boolean" | "string[]" | "json";
   readonly default?: unknown;
-  /** 必填：缺少时配置非法，插件静止。 */
   readonly required?: boolean;
-  /** 取值域或约束的人读描述，校验器按 type 施加。 */
+  readonly values?: readonly string[];
+  readonly itemValues?: readonly string[];
+  readonly min?: number;
+  readonly max?: number;
+  readonly integer?: boolean;
+  readonly nonempty?: boolean;
+  readonly pattern?: string;
+  readonly excluded?: readonly string[];
   readonly constraint?: string;
-  /** 不写进 `hindsight://plugin/config` 的密钥类字段。 */
+  readonly appliesTo?: string;
+  readonly deprecated?: boolean;
+  readonly aliases?: readonly string[];
+  readonly migration?: string;
   readonly secret?: boolean;
 }
 
+export type RoutingMode = "direct" | "hybrid" | "judge";
+export type RecallMode = "subagent" | "programmatic" | "judge" | "off";
+export type PassiveTrigger = "post-compaction" | "context" | "turn-end";
+export type RecallAgentEffort = "lo" | "med" | "hi";
+
 const CONFIG_KEYS_LITERAL = {
   // 连接
-  baseUrl:                    { scope: "global", type: "string", required: true },
-  apiKeyEnvVar:               { scope: "global", type: "string", default: "HINDSIGHT_API_KEY" },
+  $schema:                    { scope: "global", section: "core", type: "string", required: false, appliesTo: "editor", constraint: "可选 JSON Schema 路径或 URL，供编辑器与 Agent 补全校验" },
+  baseUrl:                    { scope: "global", section: "core", type: "string", required: true, appliesTo: "connection" },
+  apiKeyEnvVar:               { scope: "global", section: "core", type: "string", default: "HINDSIGHT_API_KEY", appliesTo: "connection" },
   // 客户端行为（对齐 pi-hindsight 的成熟参数设计）
-  timeoutMs:                  { scope: "global", type: "number", default: 30000, constraint: "毫秒，HTTP 单次请求上限；0 为无限等" },
-  enabled:                    { scope: "global", type: "boolean", default: true, constraint: "false 时插件静止，不注册工具与路由" },
+  timeoutMs:                  { scope: "global", section: "advanced", type: "number", default: 30000, appliesTo: "client", constraint: "毫秒，HTTP 单次请求上限；0 为无限等" },
+  enabled:                    { scope: "global", section: "core", type: "boolean", default: true, appliesTo: "plugin", constraint: "false 时插件静止，不注册工具与路由" },
+  routingMode:               { scope: "global", section: "core", type: "string", default: "direct", values: ["direct", "hybrid", "judge"], appliesTo: "legacy-intent", constraint: "Typed actions always bypass classification." },
+  recallMode:                { scope: "global", section: "core", type: "string", default: "subagent", values: ["subagent", "programmatic", "judge", "off"], appliesTo: "recall-engine", migration: "Legacy cadence values migrate to passiveCadence/passiveTriggers and never become normalized engines." },
+  passiveTriggers:           { scope: "global", section: "core", type: "string[]", default: ["post-compaction"], values: ["post-compaction", "context", "turn-end"], appliesTo: "passive", constraint: "Empty means explicit-only." },
+  passiveCadence:            { scope: "global", section: "core", type: "string", default: "every-turn", values: ["every-turn", "every-n-turns"], appliesTo: "context/turn-end" },
+  retainNudge:               { scope: "global", section: "core", type: "boolean", default: false, appliesTo: "main-only-reminder" },
+  recallModelRole:           { scope: "global", section: "recall", type: "string", required: false, default: "memory", appliesTo: "subagent", nonempty: true, constraint: "omp modelRoles 角色名（默认 memory → smol → 继承当前模型）、\"inherit\"，或精确 provider/model-id" },
+  recallEffort:              { scope: "global", section: "recall", type: "string", required: false, values: ["lo", "med", "hi"], appliesTo: "subagent", constraint: "lo | med | hi；宿主开启 task.enableEffort 时透传" },
+  recallSearchHints:        { scope: "global", section: "recall", type: "string[]", required: false, default: [], appliesTo: "subagent", constraint: "可选检索提示词，随任务说明传给寻记忆子代理" },
+  recallFallback:            { scope: "global", section: "recall", type: "string", required: false, default: "programmatic", values: ["programmatic", "diagnostic"], appliesTo: "subagent", constraint: "原生子代理不可用时的回退策略（绝不回落到 judge）" },
   // 提示词：名称到全局覆盖根找同名目录，路径按 cwd 解析；内置包始终是底座
-  promptPack:                 { scope: "global", type: "string", default: "default", constraint: "提示词资源包名称或本地相对/绝对路径" },
+  promptPack:                 { scope: "global", section: "advanced", type: "string", default: "default", appliesTo: "prompt-pack", constraint: "提示词资源包名称或本地相对/绝对路径" },
   // bank 列表
-  banks:                      { scope: "global", type: "json", required: true },
-  "banks[].id":               { scope: "bank", type: "string", required: true, constraint: "唯一短名，资源树与 judge 选项都用它" },
-  "banks[].enabled":          { scope: "bank", type: "boolean", default: true, constraint: "false 时该库完全不被加载：不建、不查、不写，资源树里也看不到" },
-  "banks[].bankId":           { scope: "bank", type: "string", required: true, constraint: "支持 ${ROLE} 占位符" },
-  "banks[].description":      { scope: "bank", type: "string", constraint: "业务职责描述，供 judge 选库时作为证据" },
-  "banks[].access":           { scope: "bank", type: "string", default: "read-write", constraint: "read | read-write" },
-  "banks[].recall.enabled":   { scope: "bank", type: "boolean", default: true },
-  "banks[].recall.maxTokens": { scope: "bank", type: "number", default: 1200 },
-  "banks[].recall.coldStart": { scope: "bank", type: "string", default: "recall", constraint: "mental-models | recall | off" },
-  "banks[].recall.tags":      { scope: "bank", type: "string[]", default: [] },
-  "banks[].recall.tagsMatch": { scope: "bank", type: "string", default: "any_strict", constraint: "any | any_strict | all | all_strict | exact" },
-  "banks[].retain.mode":      { scope: "bank", type: "string", default: "manual", constraint: "manual | decision | auto | off" },
-  "banks[].retain.scopes":    { scope: "bank", type: "json", required: true, constraint: "observationScopes，不允许留空" },
-  "banks[].retain.constantTags": { scope: "bank", type: "string[]", default: ["harness:omp"] },
-  "banks[].retain.autoTarget": { scope: "bank", type: "boolean", default: true, constraint: "false 时该库不作为写操作的自动选库候选，仅在显式给出 target 时允许写入" },
-  // 内容整形
-  retainContent:              { scope: "global", type: "json" },
-  toolFilter:                 { scope: "global", type: "json" },
-  strip:                      { scope: "global", type: "json" },
+  banks:                      { scope: "global", section: "bank", type: "json", required: true, appliesTo: "bank-list" },
+  "banks[].id":               { scope: "bank", section: "bank", type: "string", required: true, appliesTo: "bank", constraint: "唯一短名，资源树与 judge 选项都用它" },
+  "banks[].enabled":          { scope: "bank", section: "bank", type: "boolean", default: true, appliesTo: "bank", constraint: "false 时该库完全不被加载：不建、不查、不写，资源树里也看不到" },
+  "banks[].bankId":           { scope: "bank", section: "bank", type: "string", required: true, appliesTo: "bank", constraint: "支持 ${ROLE} 占位符" },
+  "banks[].description":      { scope: "bank", section: "bank", type: "string", appliesTo: "bank", constraint: "业务职责描述，供主代理与检索子代理选库时作为证据" },
+  "banks[].access":           { scope: "bank", section: "bank", type: "string", default: "read-write", appliesTo: "bank", constraint: "read | read-write" },
+  "banks[].recall.enabled":   { scope: "bank", section: "bank", type: "boolean", default: true, appliesTo: "bank" },
+  "banks[].recall.maxTokens": { scope: "bank", section: "bank", type: "number", default: 1200, appliesTo: "bank" },
+  "banks[].recall.coldStart": { scope: "bank", section: "bank", type: "string", default: "recall", appliesTo: "bank", constraint: "mental-models | recall | off" },
+  "banks[].recall.tags":      { scope: "bank", section: "bank", type: "string[]", default: [], appliesTo: "bank" },
+  "banks[].recall.tagsMatch": { scope: "bank", section: "bank", type: "string", default: "any_strict", appliesTo: "bank", constraint: "any | any_strict | all | all_strict | exact" },
+  "banks[].retain.mode":      { scope: "bank", section: "bank", type: "string", default: "manual", appliesTo: "bank", constraint: "manual | decision | auto | off" },
+  "banks[].retain.scopes":    { scope: "bank", section: "bank", type: "json", required: true, appliesTo: "bank", constraint: "observationScopes，不允许留空：常用 \"per_tag\" | \"combined\" | \"all_tags\" | \"all_tags_strict\"，或非空标签组列表 string[][]" },
+  "banks[].retain.constantTags": { scope: "bank", section: "bank", type: "string[]", default: ["harness:omp"], appliesTo: "bank" },
+  "banks[].retain.autoTarget": { scope: "bank", section: "bank", type: "boolean", default: true, appliesTo: "bank", constraint: "false 时该库不作为写操作的自动选库候选，仅在显式给出 target 时允许写入" },
+  // Content-shaping knobs remain accepted compatibility inputs, but are reserved/inert.
+  retainContent:              { scope: "global", section: "legacy", type: "json", appliesTo: "reserved-inert", constraint: "Reserved; accepted without implementing content shaping." },
+  toolFilter:                 { scope: "global", section: "legacy", type: "json", appliesTo: "reserved-inert", constraint: "Reserved; accepted without implementing content shaping." },
+  strip:                      { scope: "global", section: "legacy", type: "json", appliesTo: "reserved-inert", constraint: "Reserved; accepted without implementing content shaping." },
   // recall 行为
-  recallBudget:               { scope: "global", type: "string", default: "mid", constraint: "low | mid | high" },
-  recallTriggers:             { scope: "global", type: "string[]", default: ["context"], constraint: "context | prompt | turn-end；自动召回的触发点集合，空数组等价 explicit-only" },
-  recallInSubagents:          { scope: "global", type: "boolean", default: true, constraint: "子代理是否可自动召回：召回是只读的，写操作仍由 INV-6 拦截" },
-  recallContextTurns:         { scope: "global", type: "number", default: 4, constraint: "取样最近几轮对话作为任务上下文；每轮每种已配置角色各取最新一条" },
-  recallContextRoles:         { scope: "global", type: "string[]", default: ["user", "assistant", "tool"], constraint: "任务上下文取样哪些角色：user | assistant | tool | toolResult" },
-  recallContextStrategy:      { scope: "global", type: "string", default: "adaptive", constraint: "adaptive | user_only" },
-  recallDebounceTurns:        { scope: "global", type: "number", default: 3, constraint: "连续无焦点位移跳过刷库的轮数，0为不防抖" },
-  recallMaxQueryChars:        { scope: "global", type: "number", default: 2000 },
-  recallIntentMaxChars:       { scope: "global", type: "number", default: 800, constraint: "意图句进查询前的截断长度" },
-  recallSignatureMaxChars:    { scope: "global", type: "number", default: 600, constraint: "报错指纹进查询前的截断长度" },
-  recallTurnSampleChars:      { scope: "global", type: "number", default: 12000, constraint: "每轮消息取样尾段字符数" },
-  recallTopK:                 { scope: "global", type: "number", default: 8, constraint: "每轮最多召回条数" },
-  recallRerankCandidateLimit: { scope: "global", type: "number", default: 20, constraint: "送进 judge 重排的候选上限；判定答案空间随候选数线性变大" },
-  recallAntiPatternLimit:     { scope: "global", type: "number", default: 5, constraint: "反向踩坑通道最多注入条数" },
-  recallPreviewChars:         { scope: "global", type: "number", default: 600, constraint: "候选与命中事实的摘要长度" },
-  recallTimeoutMs:            { scope: "global", type: "number", default: 10000, constraint: "自动召回单次检索超时毫秒；0 为无限等" },
-  recallMode:                 { scope: "global", type: "string", default: "every-turn", constraint: "every-turn | every-n-turns | explicit-only" },
-  recallEveryNTurns:          { scope: "global", type: "number", default: 5, constraint: "recallMode=every-n-turns 时生效" },
-  recallMinIntervalMs:        { scope: "global", type: "number", default: 10000, constraint: "两次 recall 的最小间隔毫秒" },
-  injectTimeoutMs:            { scope: "global", type: "number", default: 15000, constraint: "异步 recall 路径的总超时毫秒，超时放弃本轮注入；0 为无限等" },
-  autoRecallTypes:            { scope: "global", type: "string[]", default: ["world", "experience", "observation"], constraint: "自动召回的事实类型清单：world | experience | observation" },
-  recallPreferObservations:   { scope: "global", type: "boolean", default: true },
-  recallQueryPreamble:        { scope: "global", type: "string", default: "omp coding task memory lookup." },
-  recallAntiPatternGuard:     { scope: "global", type: "boolean", default: true, constraint: "true 时启用反向踩坑熔断通道" },
-  recallRerankJudge:          { scope: "global", type: "boolean", default: true, constraint: "候选重排时使用 judge 打分；关掉则直接按各库检索得分取前 K 条" },
-  recallInjectJudge:          { scope: "global", type: "boolean", default: true, constraint: "注入前先判一次 inject_decision；关掉即任何非空召回都注入" },
-  recallProgrammaticMinSharedTerms: { scope: "global", type: "number", default: 0, constraint: "无 judge 注入审查时，候选必须与查询共享的实词锚点个数；0 为不过滤" },
-  recallInjectMinConfidence:  { scope: "global", type: "number", default: 0.55, constraint: "judge 认为该注入的置信度下限；低于它不是改判跳过，而是回落按重排分数决定" },
-  recallInjectPosition:       { scope: "global", type: "string", default: "append", constraint: "append | prepend；注入消息在待发送序列里的位置" },
-  persistDisplay:             { scope: "global", type: "boolean", default: true, constraint: "prompt 触发的召回是否作为持久消息留在会话里；false 则只进模型上下文" },
-  judgeAmbiguousConfidence:   { scope: "global", type: "number", default: 0.35, constraint: "判定答案低于此置信度视为歧义，按 FAILURE_MODES 降级而不是硬猜" },
+  recallBudget:               { scope: "global", section: "recall", type: "string", default: "mid", appliesTo: "recall", constraint: "low | mid | high" },
+  recallTriggers:             { scope: "global", section: "legacy", type: "string[]", deprecated: true, appliesTo: "deprecated", constraint: "Legacy trigger spellings migrate to passiveTriggers." },
+  recallInSubagents:          { scope: "global", section: "legacy", type: "boolean", default: false, appliesTo: "legacy-inline", constraint: "Only legacy context/turn-end inline programmatic retrieval in ordinary children; never seeker injection, child compaction, or spawning." },
+  recallContextTurns:         { scope: "global", section: "legacy", type: "number", default: 4, appliesTo: "legacy-inline", constraint: "取样最近几轮对话作为任务上下文；每轮每种已配置角色各取最新一条" },
+  recallContextRoles:         { scope: "global", section: "legacy", type: "string[]", default: ["user", "assistant", "tool"], appliesTo: "legacy-inline", constraint: "任务上下文取样哪些角色：user | assistant | tool | toolResult" },
+  recallContextStrategy:      { scope: "global", section: "legacy", type: "string", default: "adaptive", appliesTo: "legacy-inline", constraint: "adaptive | user_only" },
+  recallDebounceTurns:        { scope: "global", section: "legacy", type: "number", default: 3, appliesTo: "legacy-inline", constraint: "连续无焦点位移跳过刷库的轮数，0为不防抖" },
+  recallMaxQueryChars:        { scope: "global", section: "legacy", type: "number", default: 2000, appliesTo: "legacy-inline" },
+  recallIntentMaxChars:       { scope: "global", section: "legacy", type: "number", default: 800, appliesTo: "legacy-inline", constraint: "意图句进查询前的截断长度" },
+  recallSignatureMaxChars:    { scope: "global", section: "legacy", type: "number", default: 600, appliesTo: "legacy-inline", constraint: "报错指纹进查询前的截断长度" },
+  recallTurnSampleChars:     { scope: "global", section: "legacy", type: "number", default: 12000, appliesTo: "legacy-inline", constraint: "每轮消息取样尾段字符数" },
+  recallTopK:                 { scope: "global", section: "legacy", type: "number", default: 8, appliesTo: "legacy-inline", constraint: "每轮最多召回条数" },
+  recallRerankCandidateLimit: { scope: "global", section: "legacy", type: "number", default: 20, appliesTo: "legacy-judge", constraint: "送进 judge 重排的候选上限；判定答案空间随候选数线性变大" },
+  recallAntiPatternLimit:     { scope: "global", section: "legacy", type: "number", default: 5, appliesTo: "legacy-inline", constraint: "反向踩坑通道最多注入条数" },
+  recallPreviewChars:         { scope: "global", section: "legacy", type: "number", default: 600, appliesTo: "legacy-inline", constraint: "候选与命中事实的摘要长度" },
+  recallTimeoutMs:            { scope: "global", section: "legacy", type: "number", default: 10000, appliesTo: "legacy-inline", constraint: "自动召回单次检索超时毫秒；0 为无限等" },
+  recallEveryNTurns:          { scope: "global", section: "legacy", type: "number", default: 5, appliesTo: "context/turn-end", constraint: "passiveCadence=every-n-turns 时生效" },
+  recallMinIntervalMs:        { scope: "global", section: "legacy", type: "number", default: 10000, appliesTo: "context/turn-end", constraint: "两次 recall 的最小间隔毫秒" },
+  injectTimeoutMs:            { scope: "global", section: "legacy", type: "number", default: 15000, appliesTo: "context/turn-end", constraint: "异步 recall 路径的总超时毫秒，超时放弃本轮注入；0 为无限等" },
+  autoRecallTypes:            { scope: "global", section: "advanced", type: "string[]", default: ["world", "experience", "observation"], appliesTo: "recall", constraint: "自动召回的事实类型清单：world | experience | observation" },
+  recallPreferObservations:   { scope: "global", section: "advanced", type: "boolean", default: true, appliesTo: "recall" },
+  recallQueryPreamble:        { scope: "global", section: "advanced", type: "string", default: "omp coding task memory lookup.", appliesTo: "recall" },
+  recallAntiPatternGuard:     { scope: "global", section: "legacy", type: "boolean", default: true, appliesTo: "legacy-inline", constraint: "true 时启用反向踩坑熔断通道" },
+  recallRerankJudge:          { scope: "global", section: "legacy", type: "boolean", default: true, appliesTo: "legacy-judge", constraint: "候选重排时使用 judge 打分；关掉则直接按各库检索得分取前 K 条" },
+  recallInjectJudge:          { scope: "global", section: "legacy", type: "boolean", default: true, appliesTo: "legacy-judge", constraint: "注入前先判一次 inject_decision；关掉即任何非空召回都注入" },
+  recallProgrammaticMinSharedTerms: { scope: "global", section: "legacy", type: "number", default: 0, appliesTo: "legacy-inline", constraint: "无 judge 注入审查时，候选必须与查询共享的实词锚点个数；0 为不过滤" },
+  recallInjectMinConfidence:  { scope: "global", section: "legacy", type: "number", default: 0.55, appliesTo: "legacy-judge", constraint: "judge 认为该注入的置信度下限；低于它不是改判跳过，而是回落按重排分数决定" },
+  recallInjectPosition:       { scope: "global", section: "legacy", type: "string", default: "append", appliesTo: "legacy-inline", constraint: "append | prepend；注入消息在待发送序列里的位置" },
+  persistDisplay:             { scope: "global", section: "legacy", type: "boolean", default: true, appliesTo: "legacy-inline", constraint: "prompt 触发的召回是否作为持久消息留在会话里；false 则只进模型上下文" },
+  judgeAmbiguousConfidence:   { scope: "global", section: "legacy", type: "number", default: 0.35, appliesTo: "legacy-judge", constraint: "判定答案低于此置信度视为歧义，按 FAILURE_MODES 降级而不是硬猜" },
   // 全量会话回写已废弃（INV-14：聊天流水账严禁入库）；flush 仅保留队列重试触发
-  retryQueueMaxAttempts:      { scope: "global", type: "number", default: 5, constraint: "离线重试上限，超限移入 failed" },
+  retryQueueMaxAttempts:      { scope: "global", section: "advanced", type: "number", default: 5, appliesTo: "retry-queue", constraint: "离线重试上限，超限移入 failed" },
   // 运行
-  decomposerRole:             { scope: "global", type: "string", default: "smol", constraint: "用于入口长意图解构与切分的 omp 模型角色" },
-  defaultRole:                { scope: "global", type: "string" },
-  logLevel:                   { scope: "global", type: "string", default: "info", constraint: "debug | info | warn | error" },
+  decomposerRole:             { scope: "global", section: "legacy", type: "string", default: "smol", appliesTo: "legacy-judge", constraint: "用于入口长意图解构与切分的 omp 模型角色" },
+  defaultRole:                { scope: "global", section: "advanced", type: "string", appliesTo: "bank-template" },
+  logLevel:                   { scope: "global", section: "advanced", type: "string", default: "info", appliesTo: "diagnostics", constraint: "debug | info | warn | error" },
 } as const satisfies Record<string, ConfigKeySpec>;
 
 export const CONFIG_KEYS: Readonly<Record<string, ConfigKeySpec>> = CONFIG_KEYS_LITERAL;
@@ -338,6 +562,14 @@ export interface JudgeQuestionSpec {
   /** 只在上一问取到某些答案时才问。 */
   readonly when?: { readonly question: string; readonly in: readonly string[] };
 }
+export type JudgeQuestionId = "intent_cardinality" | "action_family" | "retrieval_depth" | "retain_source" | "knowledge_base_action" | "mental_model_action" | "operation_action" | "target_bank" | "inject_decision" | "candidate_rerank";
+
+/** Static pack-required questions are separate from dynamic candidate criteria. */
+export const PACK_REQUIRED_QUESTIONS: readonly JudgeQuestionSpec["id"][] = [
+  "intent_cardinality", "action_family", "retrieval_depth", "retain_source",
+  "knowledge_base_action", "mental_model_action", "operation_action", "target_bank", "inject_decision",
+];
+export const DYNAMIC_JUDGE_QUESTIONS = ["candidate_rerank"] as const;
 
 const JUDGE_QUESTIONS_LITERAL = [
   // ── 门禁层：意图复合度与解构判定（由本地 System One 毫秒级判决，零规则脆弱性）──
@@ -404,7 +636,6 @@ const JUDGE_QUESTIONS_LITERAL = [
   },
 ] as const satisfies readonly JudgeQuestionSpec[];
 
-export type JudgeQuestionId = (typeof JUDGE_QUESTIONS_LITERAL)[number]["id"];
 export const JUDGE_QUESTIONS: readonly JudgeQuestionSpec[] = JUDGE_QUESTIONS_LITERAL;
 
 // ─────────────────────────────────────────────────────────────
@@ -523,6 +754,12 @@ export const RECEIPT_TEMPLATES: readonly ReceiptSpec[] = [
     summary: "Knowledge page created or refreshed",
     requiredFields: ["pagePath", "sourceQuery", "tags", "operationId"],
   },
+  { kind: "delegated_recall", summary: "Native seeker started, joined, or reused", requiredFields: ["requestId", "agentId", "jobId", "disposition"] },
+  { kind: "recall_dispatch", summary: "Selected engine and trigger, or a precise skip reason", requiredFields: ["engine", "trigger", "code", "reason"] },
+  { kind: "recall_unavailable", summary: "Delegation unavailable before launch; denial and abort never fall back", requiredFields: ["reason", "fallback"] },
+  { kind: "recall_disabled", summary: "Recall disabled by config or missing configuration", requiredFields: ["code", "reason"] },
+  { kind: "ambiguous_target", summary: "Bank or leaf target is ambiguous or conflicting", requiredFields: ["target", "reason"] },
+  { kind: "partial_outcome", summary: "Some requested banks or operations failed", requiredFields: ["reached", "failed", "reason"] },
 ] as const;
 
 export interface HintSpec {
@@ -557,6 +794,13 @@ export const HINT_TEMPLATES: readonly HintSpec[] = [
     diagnosis: "Remote Hindsight instance temporarily offline; payload saved to local retry queue.",
     suggestedAction: "Payload is queued in local filesystem and will automatically retry in background.",
   },
+  { scenario: "recall_disabled", diagnosis: "Recall is disabled; no engine or fallback may run.", suggestedAction: "Enable recall in config or explicitly reflect instead." },
+  { scenario: "agent_unavailable", diagnosis: "Native seeker delegation is unavailable before launch.", suggestedAction: "Inspect role discovery/job-manager diagnostics; use the configured programmatic fallback only when permitted." },
+  { scenario: "policy_denied", diagnosis: "Host policy denied recall or task admission.", suggestedAction: "Ask the operator to grant the required task policy; do not retry through another engine." },
+  { scenario: "ambiguous_target", diagnosis: "The target does not identify exactly one eligible bank and leaf.", suggestedAction: "Supply a canonical bank short name and exact leaf or ID." },
+  { scenario: "partial_outcome", diagnosis: "Some banks or operations did not complete.", suggestedAction: "Inspect reached/failed banks and retry only the failed scope." },
+  { scenario: "recursion_guard", diagnosis: "A Hindsight seeker cannot spawn children.", suggestedAction: "Return evidence to the owning main session instead." },
+  { scenario: "policy_changed", diagnosis: "The configuration or caller scope changed after planning.", suggestedAction: "Issue a fresh hindsight call under the current policy." },
 ] as const;
 
 // ─────────────────────────────────────────────────────────────
@@ -595,9 +839,9 @@ export const QUEUE_LAYOUT = {
 // ─────────────────────────────────────────────────────────────
 
 const RECALL_LAYERS_LITERAL = [
-  { id: "L1", name: "常驻", source: "mental-models", trigger: "prompt-rebuild", cost: "zero-retrieval", budgetKey: "banks[].recall.maxTokens" },
-  { id: "L2", name: "每轮", source: "recall", trigger: "before-agent-start/context", cost: "one-recall", budgetKey: "banks[].recall.maxTokens" },
-  { id: "L3", name: "显式", source: "tool-or-command", trigger: "on-demand", cost: "judge+operation", budgetKey: "judge:budget" },
+  { id: "L1", name: "默认被动", source: "native-subagent", trigger: "post-compaction", cost: "native-task", budgetKey: "harness-managed" },
+  { id: "L2", name: "可选被动", source: "configured-engine", trigger: "context|turn-end", cost: "configured-engine", budgetKey: "none" },
+  { id: "L3", name: "显式", source: "tool-or-command", trigger: "explicit", cost: "configured-engine", budgetKey: "none" },
 ] as const satisfies readonly RecallLayerSpec[];
 
 export interface RecallLayerSpec {
@@ -615,7 +859,9 @@ export const RECALL_FENCE = {
   open: "<hindsight_memories>",
   close: "</hindsight_memories>",
   preambleKey: "recall.preamble",
-  role: "user",
+  role: "custom",
+  customType: "hindsight.recall",
+  attribution: "agent",
 } as const;
 
 // ─────────────────────────────────────────────────────────────
@@ -659,12 +905,17 @@ const MODULES_LITERAL = [
   { name: "paths",       layer: "core",     responsibility: "PATH_ROUTES 路由匹配、参数解码、pathMapping 反解本地路径" },
   { name: "render",      layer: "core",     responsibility: "各路由的文档渲染（列表分页、叶正文、引用行）" },
   { name: "queue",       layer: "core",     responsibility: "QUEUE_* 状态机、原子 rename claim、恢复" },
-  { name: "shaping",     layer: "core",     responsibility: "retainContent/toolFilter/strip 应用、JSONL 整形" },
-  { name: "judge",       layer: "core",     responsibility: "JUDGE_QUESTIONS 问答、裁剪、日志、判定转操作" },
-  { name: "ops",         layer: "core",     responsibility: "按 OPERATIONS 执行具体操作并返回路径" },
-  { name: "runtime",     layer: "core",     responsibility: "HindsightRuntime 状态单例（client+config+healthy），只存状态不做装配" },
-  { name: "lifecycle",   layer: "adapter",  responsibility: "omp 事件接入：session_start/shutdown、before_agent_start、context、agent_end" },
-  { name: "recall",      layer: "adapter",  responsibility: "RECALL_LAYERS 实现：L1 拼接、L2 查询构造与注入、围栏" },
+  { name: "shaping",    layer: "core",     responsibility: "Reserved content-shaping compatibility knobs; inert" },
+  { name: "judge",       layer: "core",     responsibility: "Legacy lazy judgment only; no plugin judge on default routes" },
+  { name: "direct",      layer: "core",     responsibility: "Pure typed/intent planning, target provenance, and conservative approval" },
+  { name: "ops",         layer: "core",     responsibility: "Execute ToolActionId HTTP dispositions and return typed receipts" },
+  { name: "slots",       layer: "core",     responsibility: "Materialize ActionInputFields for typed and legacy requests" },
+  { name: "decomposer",  layer: "core",     responsibility: "Legacy-only decomposition behind an explicit port" },
+  { name: "payload",     layer: "core",     responsibility: "Exact typed retain payload loading and magic/file semantics" },
+  { name: "plugin/runtime", layer: "adapter", responsibility: "Caller-scoped runtime binding, immutable config generation, and journal" },
+  { name: "recall-service", layer: "adapter", responsibility: "Async native delegation and owner-scoped dispatch without scheduler state" },
+  { name: "recall-host", layer: "adapter", responsibility: "Native task/spawn hooks with true SessionManager.forkFrom conversation forks" },
+  { name: "legacy-judge", layer: "adapter", responsibility: "Lazy omp judge/decomposer host bindings for legacy lanes" },
   { name: "retain",      layer: "adapter",  responsibility: "flush 时机表、pending 标记、tool entry 入队" },
   { name: "delivery",    layer: "adapter",  responsibility: "Hindsight HTTP 异步提交端，离线时写入本地 retry-queue 并在后台重试" },
   { name: "tool",        layer: "entry",    responsibility: "单工具注册、审批级别、子代理只读" },
@@ -685,20 +936,26 @@ export const MODULE_LAYERS = ["core", "adapter", "entry"] as const;
 // ─────────────────────────────────────────────────────────────
 
 export const INVARIANTS = [
-  { id: "INV-1", statement: "每个操作要么有 judge 判据，要么只经资源树或命令触达", check: "OPERATIONS[*].judgeKey 在文本模块中存在" },
-  { id: "INV-2", statement: "工具能返回的信息必有路径", check: "每个 OPERATIONS[*].returns 的模式在 PATH_ROUTES 中存在" },
-  { id: "INV-3", statement: "写操作必须落在 retain.mode 允许的 bank", check: "write 操作执行前校验 bank 配置" },
-  { id: "INV-4", statement: "judge 不发明选项", check: "判定结果必须属于当轮问题选项集合" },
-  { id: "INV-5", statement: "代码读到的配置键都在 CONFIG_KEYS 中", check: "配置读取函数只接受 keyof CONFIG_KEYS" },
-  { id: "INV-6", statement: "子代理不能执行写操作", check: "write 操作在 ctx.agent.kind === 'sub' 时拒绝" },
-  { id: "INV-7", statement: "自动路径失败不抛错直达 agent", check: "lifecycle 与 recall 入口全部 try/catch 并记 FAILURE_MODES" },
-  { id: "INV-8", statement: "库内数据叶不可变，运维视图可变", check: "PATH_ROUTES.immutable 与 handler 返回一致" },
-  { id: "INV-9", statement: "依赖只从 entry 经 adapter 指向 core", check: "模块 import 图无反向边" },
-  { id: "INV-10", statement: "observationScopes 必填，不给静默默认", check: "配置校验拒绝缺失，插件静止于 INVALID_CONFIG" },
-  { id: "INV-11", statement: "单工具参数仅限 intent/content/file/target 四项，严禁暴露宽泛 meta", check: "TOOL_PARAMETERS 严格为四项且必需性自洽" },
-  { id: "INV-12", statement: "长篇载荷（content/file）严禁进入 System One 判定上下文", check: "CONTEXT_PROJECTIONS[*].forbidden 包含 payload_text" },
-  { id: "INV-13", statement: "失败反馈必须携带启发式修复调用模板", check: "HINT_TEMPLATES 覆盖全部失败模式建议" },
-  { id: "INV-14", statement: "本地到云端的文档同步由 Agent 管理，插件不做异步异构双向同步", check: "CONFIG_KEYS 不含 pathMapping，核心层无文件监控与写回钩子" },
+  { id: "INV-1", statement: "Every executable action has one typed identity, slots, effect, disposition and return route", check: "TOOL_ACTIONS is total and legacy judge IDs map into it" },
+  { id: "INV-2", statement: "Every tool-returned artifact has a registered canonical route", check: "Each TOOL_ACTIONS return normalizes to PATH_ROUTES" },
+  { id: "INV-3", statement: "Every write is bound to one explicitly resolved eligible bank and target", check: "Write planner/executor rechecks bank, leaf, access and retain policy before effects" },
+  { id: "INV-4", statement: "Legacy judges choose only declared options; default routes invoke no plugin judge", check: "Decision validation uses JUDGE_QUESTIONS; default import/runtime tests forbid judge initialization" },
+  { id: "INV-5", statement: "All config keys, enum values, array items, ranges and migrations are registered", check: "Parser derives validation from CONFIG_KEYS and merges normalized layers before defaults" },
+  { id: "INV-6", statement: "Every subagent is write-denied and recall children are anti-recursion guarded", check: "Subagent guard precedes payload IO; before_subagent_spawn blocks recall descendants from spawning more recall tasks" },
+  { id: "INV-7", statement: "Passive failures are visible diagnostics and never interrupt the main turn; denial/abort never bypass policy", check: "Lifecycle/dispatch journals one precise outcome and does not fall back after denial or cancellation" },
+  { id: "INV-8", statement: "Route metadata declares actual visibility and mutability; scheme default is conservatively mutable", check: "Every resolved InternalResource carries PATH_ROUTES immutable/scope; host presentation semantics only" },
+  { id: "INV-9", statement: "Dependencies flow entry → adapter → core; core imports no omp host API", check: "MODULES and implementation import graph contain no reverse edge" },
+  { id: "INV-10", statement: "Observation scopes are required and never silently defaulted", check: "Merged config validation rejects missing banks[].retain.scopes" },
+  { id: "INV-11", statement: "One strict finite wire shape decodes to explicit actions or the four-key legacy form", check: "TOOL_PARAMETERS is finite; ActionInputFields enforces required alternatives and rejects inapplicable fields" },
+  { id: "INV-12", statement: "Long payload text, file bytes and chat transcripts never enter legacy judge context", check: "All legacy projections forbid payload_text/full_chat_transcript; direct payloads bypass classification" },
+  { id: "INV-13", statement: "Failures provide meaningful diagnosis and a directly usable repair action", check: "Every HINT_TEMPLATES entry has scenario, diagnosis and suggestedAction" },
+  { id: "INV-14", statement: "No chat transcript export, history synchronization, or pathMapping revival", check: "Retain never writes intent/transcript/instructions; no file watcher or pathMapping implementation" },
+  { id: "INV-15", statement: "Defaults perform zero plugin judge and zero startup memory retrieval", check: "routingMode=direct, recallMode=subagent, passiveTriggers=[post-compaction], retainNudge=false" },
+  { id: "INV-16", statement: "Only configured post-compaction is passive by default; optional lanes are explicit opt-ins", check: "No startup/switch/context/turn-end retrieval without matching passiveTriggers" },
+  { id: "INV-17", statement: "Reservations are synchronous and idempotent per owner, branch and compaction anchor", check: "Request key includes owner/boundary/generation; compaction key includes exact committed event ID" },
+  { id: "INV-18", statement: "Passive recall delivery is custom-attributed to the agent in its owning session", check: "RECALL_FENCE.role=custom; no synthetic user messages or duplicate summaries" },
+  { id: "INV-19", statement: "Delegation uses a true conversation fork, including after compaction, and the native omp modelRoles chain", check: "before_subagent_spawn stages SessionManager.forkFrom; recallModelRole resolves memory then smol then inherited model" },
+  { id: "INV-20", statement: "recallMode=off, invalid config, disabled banks and policy denial dominate every engine fallback", check: "Recall disabled returns recall_disabled without agent, programmatic or judge execution" },
 ] as const;
 
 export type InvariantId = (typeof INVARIANTS)[number]["id"];

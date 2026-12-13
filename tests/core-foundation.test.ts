@@ -239,10 +239,11 @@ describe("config: 解析与默认值", () => {
     expect(config.apiKeyEnvVar).toBe(CONFIG_KEYS.apiKeyEnvVar?.default as string);
     expect(config.banks).toHaveLength(2);
 
-    // 全局键名与 HindsightConfig 字段同名。
+    // 全局键名与 HindsightConfig 字段同名；没有默认值的可选键（如 recallEffort）
+    // 按设计在 omitted 时不出现在配置对象里。
     const asRecord = config as unknown as Record<string, unknown>;
     for (const [key, spec] of Object.entries(CONFIG_KEYS)) {
-      if (spec.scope !== "global") continue;
+      if (spec.scope !== "global" || spec.default === undefined) continue;
       expect(asRecord[key]).toBeDefined();
     }
 
@@ -257,12 +258,14 @@ describe("config: 解析与默认值", () => {
     expect(config.injectTimeoutMs).toBe(CONFIG_KEYS.injectTimeoutMs?.default as number);
     expect(config.autoRecallTypes).toEqual(CONFIG_KEYS.autoRecallTypes?.default as string[]);
     expect(config.persistDisplay).toBe(CONFIG_KEYS.persistDisplay?.default as boolean);
-    expect(config.recallTriggers).toEqual(CONFIG_KEYS.recallTriggers?.default as string[]);
+    // `recallTriggers` 是 passiveTriggers 的兼容视图；旧的默认值已随废弃键移除。
+    expect(config.recallTriggers).toEqual(config.passiveTriggers);
     expect(config.recallInSubagents).toBe(CONFIG_KEYS.recallInSubagents?.default as boolean);
     expect(config.judgeAmbiguousConfidence).toBe(
       CONFIG_KEYS.judgeAmbiguousConfidence?.default as number,
     );
-    expect(config.decomposerRole).toBe(CONFIG_KEYS.decomposerRole?.default as string);
+    expect(config.recallModelRole).toBe(CONFIG_KEYS.recallModelRole?.default as string);
+    expect(config.recallFallback as string).toBe(CONFIG_KEYS.recallFallback?.default as string);
     expect(config.logLevel as string).toBe(CONFIG_KEYS.logLevel?.default as string);
     expect(config.defaultRole).toBeNull();
     expect(config.retainContent).toBeNull();

@@ -16,6 +16,7 @@ import {
   type JudgeQuestionId,
 } from "../../ssot/spec.ts";
 import type { DecomposedStep } from "./decomposer.ts";
+import { bankAllowsWrite, implicitWriteBanks, isWriteAction, type EngineActionId } from "./direct.ts";
 import { matchPath } from "./paths.ts";
 import { getBuiltinPromptPack } from "./prompt-pack.ts";
 import type { BankConfig, JsonValue, JudgeDecision } from "./types.ts";
@@ -24,62 +25,11 @@ import type { BankConfig, JsonValue, JudgeDecision } from "./types.ts";
 // 动作空间
 //   族系（action_family）只决定二审问哪一类；真正执行的是这里的分动作，
 //   与 `JUDGE_QUESTIONS` 里 knowledge_base_action / mental_model_action / operation_action
-//   的选项一一对应。
+//   的选项一一对应。动作身份与读写事实来自 `TOOL_ACTIONS`（经 `direct.ts` 派生），
+//   这里不再维护第二份 `ACTION_WRITES` 表。
 // ─────────────────────────────────────────────────────────────
 
-export const RESOLVED_ACTIONS = [
-  "recall",
-  "reflect",
-  "retain",
-  "document.delete",
-  "knowledge_base.tree",
-  "knowledge_base.search",
-  "knowledge_base.get",
-  "knowledge_base.page_create",
-  "knowledge_base.page_update",
-  "knowledge_base.page_delete",
-  "knowledge_base.folder_create",
-  "mental_model.list",
-  "mental_model.get",
-  "mental_model.create",
-  "mental_model.refresh",
-  "mental_model.delete",
-  "operation.list",
-  "operation.get",
-  "operation.cancel",
-  "nothing",
-] as const;
-
-export type ResolvedActionId = (typeof RESOLVED_ACTIONS)[number];
-
-/** 会改远端状态的动作：子代理一律拦截（INV-6），判定目标库时也只看可写库。 */
-const ACTION_WRITES: Readonly<Record<ResolvedActionId, boolean>> = {
-  recall: false,
-  reflect: false,
-  retain: true,
-  "document.delete": true,
-  "knowledge_base.tree": false,
-  "knowledge_base.search": false,
-  "knowledge_base.get": false,
-  "knowledge_base.page_create": true,
-  "knowledge_base.page_update": true,
-  "knowledge_base.page_delete": true,
-  "knowledge_base.folder_create": true,
-  "mental_model.list": false,
-  "mental_model.get": false,
-  "mental_model.create": true,
-  "mental_model.refresh": true,
-  "mental_model.delete": true,
-  "operation.list": false,
-  "operation.get": false,
-  "operation.cancel": true,
-  nothing: false,
-};
-
-export function isWriteAction(action: ResolvedActionId): boolean {
-  return ACTION_WRITES[action];
-}
-
+export { isWriteAction };
 export type ActionFamily =
   | "memory_query"
   | "memory_retain"
@@ -101,7 +51,7 @@ type MentalModelOption = "list" | "get" | "create" | "refresh" | "delete";
 
 type OperationOption = "list" | "get" | "cancel" | "delete_document";
 
-const KNOWLEDGE_BASE_ACTIONS: Readonly<Record<KnowledgeBaseOption, ResolvedActionId>> = {
+const KNOWLEDGE_BASE_ACTIONS: Readonly<Record<KnowledgeBaseOption, EngineActionId>> = {
   tree: "knowledge_base.tree",
   search: "knowledge_base.search",
   get: "knowledge_base.get",
@@ -111,7 +61,7 @@ const KNOWLEDGE_BASE_ACTIONS: Readonly<Record<KnowledgeBaseOption, ResolvedActio
   folder_create: "knowledge_base.folder_create",
 };
 
-const MENTAL_MODEL_ACTIONS: Readonly<Record<MentalModelOption, ResolvedActionId>> = {
+const MENTAL_MODEL_ACTIONS: Readonly<Record<MentalModelOption, EngineActionId>> = {
   list: "mental_model.list",
   get: "mental_model.get",
   create: "mental_model.create",
@@ -119,7 +69,7 @@ const MENTAL_MODEL_ACTIONS: Readonly<Record<MentalModelOption, ResolvedActionId>
   delete: "mental_model.delete",
 };
 
-const OPERATION_ACTIONS: Readonly<Record<OperationOption, ResolvedActionId>> = {
+const OPERATION_ACTIONS: Readonly<Record<OperationOption, EngineActionId>> = {
   list: "operation.list",
   get: "operation.get",
   cancel: "operation.cancel",
@@ -358,7 +308,7 @@ export type UnresolvedReason = "unresolved_intent" | "ambiguous_bank";
 export type JudgeOutcome =
   | {
       readonly status: "resolved";
-      readonly action: ResolvedActionId;
+      readonly action: EngineActionId;
       /** 目标 bank 的短名（配置 id）；nothing 为 null。 */
       readonly bank: string | null;
       /** 整条链上最低的置信度：最弱的一环决定这次判定有多可信。 */
@@ -404,7 +354,7 @@ async function specialization(
   decisions: JudgeDecision[],
   overrides?: JudgeOverrides,
   limits?: JudgeLimits,
-): Promise<ResolvedActionId> {
+): Promise<EngineActionId> {
   switch (family) {
     case "memory_query": {
       const depth = await askChoice("retrieval_depth", step, availableBanks, env, judgePort, {}, overrides);
@@ -462,7 +412,7 @@ async function specialization(
 
 /** 写操作只在可写的库里选；读操作在全部库里选。显式 target 与单库配置都免问。 */
 async function chooseBank(
-  action: ResolvedActionId,
+  action: EngineActionId,
   step: DecomposedStep,
   availableBanks: readonly BankConfig[],
   env: ExecutionEnv,
@@ -481,11 +431,7 @@ async function chooseBank(
   }
 
   // 未显式给出 target 时：写操作必须硬排除 autoTarget=false 的保护库（如 skill/规范库）。
-  const candidates = availableBanks.filter((bank) => {
-    if (!allowsWrite(action, bank)) return false;
-    if (isWriteAction(action) && bank.retain.autoTarget === false) return false;
-    return true;
-  });
+  const candidates = implicitWriteBanks(action, availableBanks);
   if (candidates.length === 0) return { status: "unresolved", reason: "ambiguous_bank", decisions };
   if (candidates.length === 1) return resolved(action, candidates[0]?.id ?? null, decisions);
 
@@ -498,11 +444,9 @@ async function chooseBank(
   return resolved(action, answer.choice, decisions);
 }
 
-function allowsWrite(action: ResolvedActionId, bank: BankConfig): boolean {
-  if (!isWriteAction(action)) return true;
-  if (bank.access !== "read-write") return false;
-  // retain.mode = off 表示这个库不接受新记忆；知识页与心智模型的写入不受它约束。
-  return action === "retain" ? bank.retain.mode !== "off" : true;
+/** 读写事实与库授权只有一份：`direct.ts` 的共享门禁。 */
+function allowsWrite(action: EngineActionId, bank: BankConfig): boolean {
+  return bankAllowsWrite(action, bank);
 }
 
 /** target 既可能是 `hindsight://<bank>/...`，也可能直接是 bank 短名。 */
@@ -514,7 +458,7 @@ function bankKeyOf(target: string): string | null {
 }
 
 function resolved(
-  action: ResolvedActionId,
+  action: EngineActionId,
   bank: string | null,
   decisions: readonly JudgeDecision[],
 ): JudgeOutcome {
@@ -632,11 +576,11 @@ export async function decideInjection(
 }
 
 function optionMap<Option extends string>(
-  table: Readonly<Record<Option, ResolvedActionId>>,
+  table: Readonly<Record<Option, EngineActionId>>,
   option: string,
   questionId: string,
-): ResolvedActionId {
-  const action = (table as Readonly<Record<string, ResolvedActionId>>)[option];
+): EngineActionId {
+  const action = (table as Readonly<Record<string, EngineActionId>>)[option];
   if (action === undefined) throw new Error(`题目 ${questionId} 的选项 ${option} 没有对应动作`);
   return action;
 }

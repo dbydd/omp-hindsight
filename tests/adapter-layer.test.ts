@@ -20,7 +20,8 @@ import {
 } from "../src/plugin/runtime.ts";
 import { registerHindsightTool } from "../src/plugin/tool.ts";
 import { registerHindsightUrls, HINDSIGHT_PROTOCOL_HANDLER } from "../src/plugin/url.ts";
-import { buildAdaptiveRecallQuery, DebounceTracker } from "../src/plugin/recall.ts";
+import { buildAdaptiveRecallQuery, DebounceTracker, RECALL_HANDLE_MESSAGE_TYPE } from "../src/plugin/recall.ts";
+import { registerMessageRenderer } from "../src/plugin/ui/index.ts";
 import { HindsightStatus } from "../src/plugin/ui/status.ts";
 import { HindsightSheet } from "../src/plugin/ui/sheet.ts";
 import { renderRecallMessage } from "../src/plugin/ui/message.ts";
@@ -169,9 +170,13 @@ describe("plugin/tool: 单工具注册规范", () => {
 
     registerHindsightTool(mockPi as unknown as ExtensionAPI);
     expect(registeredTool).not.toBeNull();
-    const toolObj = registeredTool as { name: string; approval: string; strict: boolean; parameters: { safeParse: (v: unknown) => { success: boolean } } };
+    const toolObj = registeredTool as { name: string; approval: unknown; strict: boolean; parameters: { safeParse: (v: unknown) => { success: boolean } } };
     expect(toolObj.name).toBe("hindsight");
-    expect(toolObj.approval).toBe("read");
+    expect(typeof toolObj.approval).toBe("function");
+    const approve = toolObj.approval as (input: unknown) => string;
+    expect(approve({ action: "meta.status" })).toBe("read");
+    expect(approve({ action: "retain", content: "x" })).toBe("exec");
+    expect(approve({ action: "recall", query: "x" })).toBe("exec");
     expect(toolObj.strict).toBe(true);
 
     // 检查参数校验
@@ -407,7 +412,7 @@ describe("plugin/ui: reactive pi-tui 组件渲染", () => {
     expect(status.node.props().role).toBe("omp.widget.hindsight");
     const metrics = status.node.children()[0];
     expect(metrics?.kind).toBe("row");
-    expect(metrics?.children().length).toBe(3);
+    expect(metrics?.children().length).toBe(4);
 
     status.dispose();
   });
@@ -455,6 +460,9 @@ describe("plugin/ui: reactive pi-tui 组件渲染", () => {
       attribution: "agent" as const,
       details: {
         banks: ["vault"],
+        trigger: "post-compaction",
+        engine: "programmatic",
+        anchorId: "compact-1",
         facts: [
           {
             id: "f1",
@@ -486,6 +494,48 @@ describe("plugin/ui: reactive pi-tui 组件渲染", () => {
       expect(rendered.kind).toBe("card");
       expect(rendered.props().role).toBe("hindsight.recall");
       expect(rendered.children().length).toBe(3);
+    }
+  });
+
+  test("registerMessageRenderer 同时注册召回卡片与原生召回回执卡片", () => {
+    const registered = new Map<string, unknown>();
+    const api = {
+      registerMessageRenderer(customType: string, renderer: unknown) {
+        registered.set(customType, renderer);
+      },
+    } as unknown as ExtensionAPI;
+    registerMessageRenderer(api);
+    expect([...registered.keys()]).toEqual(["hindsight.recall", RECALL_HANDLE_MESSAGE_TYPE]);
+
+    const renderer = registered.get(RECALL_HANDLE_MESSAGE_TYPE) as typeof renderRecallMessage;
+    const rendered = renderer(
+      {
+        role: "custom",
+        customType: RECALL_HANDLE_MESSAGE_TYPE,
+        content: "记忆检索已在后台启动：agent://seeker · proc://job-1",
+        display: true,
+        attribution: "agent",
+        timestamp: Date.now(),
+        details: {
+          kind: "agent",
+          disposition: "started",
+          requestId: "request-1",
+          agentId: "seeker",
+          jobId: "job-1",
+          anchorId: "compact-1",
+          banks: ["team"],
+          query: "压缩前上下文衔接",
+          steer: 'write({ path: "agent://seeker", content: "..." })',
+        },
+      } as unknown as Parameters<typeof renderRecallMessage>[0],
+      { expanded: false },
+      dummyTheme,
+    );
+    expect(isUiNode(rendered)).toBe(true);
+    if (isUiNode(rendered)) {
+      expect(rendered.kind).toBe("card");
+      expect(rendered.props().role).toBe("hindsight.recall.handle");
+      expect(rendered.children().length).toBe(7);
     }
   });
 });

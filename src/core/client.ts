@@ -154,6 +154,9 @@ export interface RetainOptions {
   readonly signal?: AbortSignal;
 }
 
+/** SDK 的 scopes 字面量表落后于服务端：`all_tags` / `all_tags_strict` 只在配置侧合法。 */
+type SdkRetainOptions = NonNullable<Parameters<HindsightClient["retain"]>[2]>;
+
 export type FactType = "world" | "experience" | "observation";
 
 export interface RecallOptions {
@@ -252,6 +255,7 @@ export interface DocumentListOptions {
   readonly q?: string;
   readonly limit?: number;
   readonly offset?: number;
+  readonly signal?: AbortSignal;
 }
 
 /** 文档列表行：只留浏览与回执要用的元数据，正文走文档门牌单独读。 */
@@ -355,7 +359,7 @@ export class HindsightHttpClient {
         documentId: item.documentId,
         tags: item.tags,
         entities: item.entities,
-        observationScopes: item.observationScopes,
+        observationScopes: item.observationScopes as SdkRetainOptions["observationScopes"],
         updateMode: item.updateMode,
         async: options.async ?? true,
         signal: options.signal,
@@ -405,11 +409,12 @@ export class HindsightHttpClient {
   }
 
   async listDocuments(bank: string, options: DocumentListOptions = {}): Promise<DocumentList> {
-    return this.call("listDocuments", undefined, async () => {
+    return this.call("listDocuments", options.signal, async () => {
       const response = await this.client.listDocuments(bank, {
         q: options.q,
         limit: options.limit,
         offset: options.offset,
+        signal: options.signal,
       });
       return {
         items: response.items.map((item) => ({

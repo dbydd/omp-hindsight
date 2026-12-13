@@ -8,6 +8,7 @@
 
 import {
   CONFIG_KEYS,
+  CONFIG_SECTIONS,
   CONTEXT_PROJECTIONS,
   FAILURE_MODES,
   HINT_TEMPLATES,
@@ -19,8 +20,12 @@ import {
   PATH_ROUTES,
   QUEUE_STATES,
   QUEUE_TRANSITIONS,
+  DYNAMIC_JUDGE_QUESTIONS,
+  PACK_REQUIRED_QUESTIONS,
+  RECALL_FENCE,
   RECALL_LAYERS,
   RECEIPT_TEMPLATES,
+  TOOL_ACTIONS,
   TOOL_PARAMETERS,
 } from "./spec.ts";
 
@@ -34,7 +39,7 @@ function normalizePathRef(ref: string): string {
   return (body ?? "")
     .split("/")
     .filter((s) => s.length > 0)
-    .map((seg) => (seg.startsWith("{") && seg.endsWith("}") ? ":p" : seg))
+    .map((seg) => ((seg.startsWith("{") && seg.endsWith("}")) || seg.startsWith(":") ? ":p" : seg))
     .join("/");
 }
 
@@ -106,13 +111,36 @@ for (const t of QUEUE_TRANSITIONS) {
   if (!states.has(t.to)) fail("queue", `迁移终点 ${t.to} 未登记`);
 }
 
-// 配置键：bank 作用域的键必须带 banks[] 前缀；pathMapping 同理。
+// 配置键：section 必须登记；bank 作用域的键必须带 banks[] 前缀；pathMapping 同理。
+const configSections = new Set<string>(CONFIG_SECTIONS);
 for (const [key, spec] of Object.entries(CONFIG_KEYS)) {
+  if (!configSections.has(spec.section)) fail("INV-5", `配置键 ${key} 的 section ${spec.section} 未登记`);
+  if (!spec.appliesTo) fail("INV-5", `配置键 ${key} 缺少 appliesTo`);
   if (spec.scope === "bank" && !key.startsWith("banks[].")) {
     fail("INV-5", `配置键 ${key} 标为 bank 作用域但不在 banks[] 下`);
   }
   if (spec.scope === "pathMapping" && !key.startsWith("pathMapping[].")) {
     fail("INV-5", `配置键 ${key} 标为 pathMapping 作用域但不在 pathMapping[] 下`);
+  }
+}
+
+for (const r of PATH_ROUTES) {
+  if (r.availability === "gap" && r.endpoint !== null) fail("INV-8", `gap 路由 ${r.pattern} 必须没有虚构 endpoint`);
+}
+for (const [key, spec] of Object.entries(CONFIG_KEYS)) {
+  const value = spec.default;
+  if (typeof value === "string") {
+    if (spec.values !== undefined && !spec.values.includes(value)) fail("INV-5", `配置键 ${key} 默认值 ${value} 不在 values 内`);
+    if (spec.excluded?.includes(value) === true) fail("INV-5", `配置键 ${key} 默认值落在 excluded 内`);
+    if (spec.nonempty === true && value.trim().length === 0) fail("INV-5", `配置键 ${key} 默认值为空`);
+  }
+  if (typeof value === "number") {
+    if (spec.integer === true && !Number.isInteger(value)) fail("INV-5", `配置键 ${key} 默认值不是整数`);
+    if (spec.min !== undefined && value < spec.min) fail("INV-5", `配置键 ${key} 默认值小于 min`);
+    if (spec.max !== undefined && value > spec.max) fail("INV-5", `配置键 ${key} 默认值大于 max`);
+  }
+  if (Array.isArray(value) && spec.itemValues !== undefined) {
+    for (const item of value) if (typeof item !== "string" || !spec.itemValues.includes(item)) fail("INV-5", `配置键 ${key} 默认数组成员 ${String(item)} 不在 itemValues 内`);
   }
 }
 
@@ -135,16 +163,25 @@ for (const m of MODULES) {
   moduleNames.add(m.name);
 }
 
+for (const required of ["direct", "legacy-judge", "recall-service", "recall-host", "plugin/runtime"]) {
+  if (!moduleNames.has(required)) fail("INV-9", `模块表缺少 ${required}`);
+}
+const runtimeModule = MODULES.find((m) => m.name === "plugin/runtime");
+if (runtimeModule !== undefined && runtimeModule.layer !== "adapter") fail("INV-9", "plugin/runtime 必须属于 adapter 层");
+if (process.argv.includes("--with-implementation")) {
+  console.log("implementation coverage 已请求；Wave 1 checker 不导入实现代码。");
+}
+
 // 失败模式：每条都要有可见位置。
 for (const f of FAILURE_MODES) {
   if (!f.surface || f.surface.length === 0) fail("INV-7", `失败模式 ${f.scenario} 没有可见位置`);
 }
 
-// recall 层的 budgetKey 要么指向配置键，要么是 judge 预算。
+// Recall execution budgets are owned by the host or absent; no plugin search-call budgets.
 for (const l of RECALL_LAYERS) {
-  const key = l.budgetKey;
-  if (key.startsWith("judge:")) continue;
-  if (!(key in CONFIG_KEYS)) fail("recall", `层 ${l.id} 的 budgetKey ${key} 未登记`);
+  if (!["harness-managed", "none"].includes(l.budgetKey) && !l.budgetKey.startsWith("judge:") && !(l.budgetKey in CONFIG_KEYS)) {
+    fail("INV-19", `层 ${l.id} 的 budgetKey ${l.budgetKey} 未登记`);
+  }
 }
 
 // 不变量编号唯一。
@@ -155,15 +192,34 @@ for (const inv of INVARIANTS) {
   if (!inv.check || inv.check.length === 0) fail("meta", `不变量 ${inv.id} 缺检查方式`);
 }
 
-// INV-11：单工具参数仅限 intent/content/file/target 四项。
+// INV-11：one finite wire shape; explicit fields are action-applicable.
 const toolParamKeys = Object.keys(TOOL_PARAMETERS);
-const expectedToolParamKeys = ["intent", "content", "file", "target"];
-if (toolParamKeys.length !== 4 || !expectedToolParamKeys.every((k) => k in TOOL_PARAMETERS)) {
-  fail("INV-11", `TOOL_PARAMETERS 必须严格为 [${expectedToolParamKeys.join(", ")}]，当前为 [${toolParamKeys.join(", ")}]`);
+const expectedToolParamKeys = ["action", "intent", "target", "content", "file", "query", "id", "lookupName", "name", "sourceQuery", "parentId", "tags", "refresh"];
+if (toolParamKeys.length !== expectedToolParamKeys.length || !expectedToolParamKeys.every((k) => k in TOOL_PARAMETERS)) {
+  fail("INV-11", `TOOL_PARAMETERS 必须严格为有限字段 [${expectedToolParamKeys.join(", ")}]，当前为 [${toolParamKeys.join(", ")}]`);
 }
-if (!TOOL_PARAMETERS.intent?.required) {
-  fail("INV-11", "TOOL_PARAMETERS.intent 必须标为必填");
+const dispositions = new Set(["http", "recall", "meta", "url", "noop"]);
+for (const [id, action] of Object.entries(TOOL_ACTIONS)) {
+  if (!dispositions.has(action.disposition)) fail("INV-1", `操作 ${id} disposition 未登记`);
+  for (const ref of action.returns) {
+    const normalized = ref === "" ? "" : normalizePathRef(`hindsight://${ref}`);
+    if (!routeShapes.has(normalized)) fail("INV-2", `操作 ${id} 返回的 ${ref || "(root)"} 没有对应路由`);
+  }
+  for (const field of Object.keys(action.fields)) {
+    if (!(field in TOOL_PARAMETERS)) fail("INV-11", `操作 ${id} 字段 ${field} 不在有限 wire 字段内`);
+  }
+  for (const group of action.requiredAlternatives ?? []) {
+    if (group.length === 0) fail("INV-11", `操作 ${id} requiredAlternatives 有空组`);
+    for (const field of group) {
+      if (field !== "target" && !(field in action.fields)) fail("INV-11", `操作 ${id} requiredAlternative ${field} 不是该动作字段`);
+    }
+  }
 }
+if (RECALL_FENCE.role !== "custom") fail("INV-18", `RECALL_FENCE.role 必须为 custom，当前为 ${RECALL_FENCE.role}`);
+const staticPack = new Set<string>(PACK_REQUIRED_QUESTIONS);
+for (const q of JUDGE_QUESTIONS) if (!staticPack.has(q.id)) fail("INV-4", `静态题目 ${q.id} 未在 PACK_REQUIRED_QUESTIONS 登记`);
+for (const id of PACK_REQUIRED_QUESTIONS) if (!questionIds.has(id)) fail("INV-4", `PACK_REQUIRED_QUESTIONS ${id} 不是静态题目`);
+if (!(DYNAMIC_JUDGE_QUESTIONS as readonly string[]).includes("candidate_rerank")) fail("INV-4", "candidate_rerank 必须是动态题目");
 
 // INV-12：长篇载荷（content/file）严禁进入 System One 判定上下文。
 const tier1Projection = CONTEXT_PROJECTIONS.find((p) => p.questionId === "action_family");

@@ -1,129 +1,181 @@
-# 运行时生命周期、自适应 Recall 与高可靠队列
+# 运行时生命周期、原生 task 检索与高可靠队列
 
-`omp-hindsight` 插件在后台默默协同 Agent 的全生命周期，提供冷启动共识载入、自治过程中的动态经验感知（Skill 注入）、以及基于文件系统的高可靠异步写入调度。
+`omp-hindsight` 在 omp 会话生命周期中只做该做的事：默认在压缩前启动一次记忆检索，其余时间保持静止；显式调用时按配置的引擎执行；任何失败都只留下可见诊断，不打断主任务。
 
-本文档系统阐述运行时的三层机制：**生命周期分层注入**、**自适应上下文感知与防抖**、以及**基于目录原子重命名的无锁持久化队列**。
-
----
-
-## 一、生命周期事件与三层注入模型
-
-插件在不同时间节点向模型注入不同维度的记忆资产，兼顾即时性、上下文预算与 Prompt Caching 效率：
-
-| 分层 | 注入物 | 触发时机 | 运行成本 | 表现形态 |
-|---|---|---|---|---|
-| **L1 常驻层** | 核心心智模型（Mental Models）与知识库全景目录树 | `session_start` 及每次 prompt 重建时 | 零检索成本（数据库直读或本地缓存） | 注入为系统背景知识块，包 anti-feedback 围栏（"背景知识，非即时指令"） |
-| **L2 动态感知层** | 随执行焦点自适应召回的工程规约（Conventions）与历史决策（Decisions） | 每一轮模型推理前（`context` / `before_provider_request`） | 单次精准检索（带防抖拦截） | 作为临时 `user` 角色消息注入，带专属提示词围栏，**不持久化回会话文件** |
-| **L3 显式调用层** | 模型显式调用的检索或推理答案 | Agent 主动调用 `hindsight` 工具时 | 按需（经过 Judge 分流与 API 执行） | 作为工具返回值交付，附带 `hindsight://` 唯一门牌路径 |
+本文档描述 SPEC_VERSION 3.0.0 的运行时契约：触发、owner 门禁、会话分叉、原生 task 交付、内联引擎、队列与降级。
 
 ---
 
-## 二、长程自治中的自适应 Recall（动态 Skill 注入）
+## 一、生命周期事件与默认触发
 
-在实际工程开发中，Agent 绝大多数时间处于**长程自治推进状态**。在接到人类的一条宏观任务后，Agent 会自主执行多达数十轮的代码查看、编辑、编译测试与调试排错。
+| 事件 | 主会话 | 子会话 |
+|---|---|---|
+| `session_start` | 读取配置、装配运行时/状态挂件；**不检索**、不注入 | 只读视图；不建库、不对齐、不排空队列 |
+| `session_switch` / `session_clear` / `session_branch` | 重绑 owner、重置计数、使旧派发退役 | 不装配主运行时 |
+| `before_agent_start` | 维护调用方策略 | 不装配主运行时 |
+| `context`（provider 出站） | 仅当 `passiveTriggers` 显式包含 `context` 才检索 | 只有 legacy `recallInSubagents` 允许的显式内联通道 |
+| `turn-end` | 仅当显式包含 `turn-end` | 同上 |
+| `session_before_compact` | **默认检索点**：在压缩前分叉会话并派发一次检索 | 不触发、不派生任何 agent |
+| `session_shutdown` | 退役 owner、取消计时器、detach UI | 清理只读绑定 |
+| `tool_execution_end` | `context_notes` 后的一次性 nudge，且 `retainNudge:true` | 不注入 |
 
-如果此时死板地只去拼接最初的 `user` 提问作为检索词，会导致两大缺陷：
-1. **焦点刻舟求剑**：当助手在第 8 轮深入排查“某一特定动态链接库缺失”时，记忆系统仍在反复搜最初的宏观指令，无法提供任何技术援助。
-2. **规约挂载失效**：Hindsight 中沉淀的工程规约（`knowledge:convention`）与历史决策（`knowledge:decision`）无法随执行焦点动态浮现。
+没有 L1 冷启动注入，也没有“每次 prompt 重建都载入心智模型”的路径。旧文档中的 L1/L2/L3 命名已废弃；当前真实分层见 `docs/generated/runtime.md`。
 
-### 自适应上下文提取器的工作机制
+`recallMode:"off"` 或配置非法/缺失/`enabled:false` 时，所有自动检索与 task 派发都停止；显式 `reflect` 仍可直接执行，用户仍可浏览资源树。
 
-系统引入自适应提取器，在每轮推理前动态捕获技术特征：
+---
 
+## 二、owner 与代际门禁
+
+派发前，插件先解析**精确的** owning `AgentSession`：
+
+- `AgentRegistry.global().list()` + `isLocalAgentSession`；
+- 先比较 `sessionManager` 对象身份，再比较唯一的 session file 与 session ID；
+- 绝不取“第一个 main/cwd 匹配”。
+
+派发时冻结 owner session ID、配置 generation 与压缩前锚点；异步交付前重新比较当前身份与代际。新 session、switch、clear、branch、shutdown 或配置变更会使旧派发退役。
+
+显式召回在调用者的工具回合内执行，不受被动触发条件限制。被动路径只分叉会话并交给原生 job manager，插件不另设计时器、冷却或准入队列。
+
+---
+
+## 三、召回请求与调度
+
+- 插件只记录触发点、归一化 query、可见 bank 与 abort signal。
+- 调度、去重、并发、parking 与回收全部交给 omp 原生 `task` 与 job manager；插件不维护第二套状态机。
+- 压缩请求由宿主压缩事件串行化：同一次提交只派发一次；显式请求各次独立。
+- 配置 generation 在执行时复核；已变化则放弃派发并返回 `policy_changed`，不产生副作用。
+
+---
+
+## 四、会话分叉与上下文继承
+
+- 子代理通过 `SessionManager.forkFrom` 从当前会话分叉：既有消息前缀原样复制，不承诺也不使用“人工拼装的有界摘录”。
+- 分叉结果暂存为 `<artifactsDir>/<spawnKey>.jsonl`，由 `before_subagent_spawn` 交给宿主。
+- `session_before_compact` 触发时抓取的是压缩前状态；父会话随后得到新的摘要，两者互不污染。即使宿主使用不透明的远端压缩，子代理仍拥有完整前缀。
+- 模型随 `{ model }` 返回值确定：`recallModelRole`（默认 `memory`）→ `smol` → 当前模型；`recallEffort` 仅在宿主允许 `task.enableEffort` 时透传。
+- 子代理从自己的任务系统提示与分叉历史开始；`task` 文本只放用户请求与检索提示，稳定指令不再依赖角色文件。
+
+---
+
+## 五、原生派发与硬边界
+
+### 1. 预检
+
+顺序固定：
+
+1. `session.asyncJobManager` 存在；
+2. 未处于 plan mode；
+3. 原生 `task` 存在且未被遮蔽；
+4. `session.getToolForEvalBridge("task")` 可用；
+5. 原生 `write` 与 IRC 可用；
+6. 持久 session storage 支持跨 worker 交接；
+7. job manager 未满。
+
+任何一项失败都产生具体诊断，不进入猜测或替代执行。没有角色文件可查，也没有角色遮蔽问题。
+
+### 2. 分配
+
+- `toolCallId` 由插件生成且稳定可追踪；任务名在同一会话内唯一。
+- 批量模式：`{ context: "Retrieve scoped Hindsight evidence for the parent.", tasks: [{ name, agent, task, isolated: false, ...overrides }] }`。
+- 非批量模式：扁平项。
+- 单条 `task` 文本；不与 `steps` 混用；不传 `sourceSession`、`solutionSpace`、`fork:self`、额外 checkout 或 `task.tools`。
+- 模型与 effort 由 `before_subagent_spawn` 返回的 `{ model }` 与宿主 `task.enableEffort` 决定，工具层不覆盖。
+
+### 3. 句柄验证
+
+只信任原生返回 details：
+
+- 恰好一条 progress 行；
+- `details.async.type === "task"`；
+- 非空 `jobId`；
+- 非空 `progress[0].id`；
+- 无 `isError`；
+- `manager.getJob(jobId).agentId === progress[0].id`（佐证）。
+
+通过后记录 `DelegatedRecallReceipt`：
+
+```ts
+{ kind: "delegated_recall", requestId, agentId, jobId?, disposition: "started" | "joined" | "reused" }
 ```
-[ 最近 N 轮消息窗口 (user, assistant, tool) ]
-                      │
-                      ▼
-        【自适应上下文提取器】
-   ┌──────────────────┴──────────────────┐
-   ▼                                     ▼
-[ 报错优先通道 ]                      [ 自治意图通道 ]
-- 抓取非零退出码与 stderr 报错        - 提取助手的 Plan / Sub-goal
-- 提取异常签名 (如 ORA-01461)         - 提取当前操作的目标模块与路径
-   └──────────────────┬──────────────────┘
-                      ▼
-               [ 噪音彻底过滤 ]
-        - 剥离大段代码 diff 与二进制日志
-        - 仅保留核心语义骨架与错误指纹
-                      │
-                      ▼
-               [ 双通道定向检索 ]
-        - 检索事实 (facts)
-        - 定向召回规约 (knowledge:convention/decision)
-                      │
-                      ▼
-            [ 焦点位移防抖判断 ]
-   - 比较最近操作对象是否发生位移？
-   - 连续在同一文件微调且无新报错 → 跳过刷库
-                      │
-                      ▼
-         [ 动态 Skill 临时消息注入 ]
-```
 
-1. **报错优先通道（Error-first Heuristics）**：
-   若最近工具执行失败（exitCode != 0 或 stderr 报错），提取器立刻抓取错误指纹（如 `ORA-01461` 或 `VectorChord dimension overflow`）与故障文件，以此作为核心检索词。
-2. **自治行动意图通道（Plan & Intent Mining）**：
-   在连续的正常执行流中，提取器提取助手段落开头的行动意图句（如“正在为数据同步模块添加原子锁”）以及正在操作的目标实体。
-3. **噪音过滤**：
-   强制剥离长段代码 diff、数据 dump 与十六进制日志，只保留语义主干。
-4. **动态 Skill 注入形态**：
-   检索出的规约与决策作为一条临时的 `user` 角色消息注入，带有清晰的前言围栏：
-   > `[System note: The following context guidelines and project skills were surfaced from Hindsight based on your current execution focus. Use them to guide your next action; prioritize recent when conflicting; ignore irrelevant entries:]`
-   - **完全不写回会话文件**：确保会话存储文件的纯净，并最大化利用大模型接口的提示词缓存（Prompt Caching）。
+显式调用直接返回 `agent://<childId>` 与 `proc://<jobId>`；被动路径只发**一条** `role:"custom"`、`attribution:"agent"`、`deliverAs:"nextTurn"`、`triggerTurn:false` 的句柄通知，并写一条 `hindsight://plugin/operations`。绝不把请求里的标签当作分配 ID。
 
-5. **反向踩坑熔断通道（Anti-Pattern Guardrail）**：
-   检索词构造器除了匹配正向的最佳实践（`knowledge:convention`），还会定向检索被打上 `knowledge:anti_pattern` 或标记为“已证伪尝试（rejected_alternative）”的记录。当助手正准备触碰历史上已知导致死锁或崩溃的脆弱组件时，围栏前言中会显式附加负向警告：
-   > `[Anti-Pattern Warning: Past attempts to modify X via Y caused fatal deadlocks. Do not retry this path.]`
-   在模型采取破坏性操作前完成拦截，阻断自主调试中的无谓死循环。
+### 4. 工具对等与防递归
 
-6. **子代理隐式认知接力（M2M Cognitive Relay）**：
-   在多代理并发或分工场景中，前序代理（如 `theorist`）产出的技术推导结论作为结构化经验直接存入 Hindsight。后序代理（如 `engineer`）在执行相关任务时，自适应 Recall 自动命中该结论，无需父代理在任务派发时在 IRC 或 Brief 中拷贝数万字上下文，实现真正的无损认知接力。
+- 子代理拥有与父代理相同的工具集；不安装 `tool_call` 白名单，不统计搜索调用次数，也不解析或改写 URL。
+- 可见库由 `hindsight://` 的 caller-scoped runtime 决定；main-only 视图对子代理返回 not-found 语义文本。
+- 写操作仍受核心 ACL 与 `banks[].access` 约束。
+- 唯一的自定义约束是防递归：`before_subagent_spawn` 识别调用方是否是检索子代理（由插件记录的 spawn key / agent id），是则立即 `{ block: true, reason: "Hindsight retrieval agents cannot spawn children" }`。普通子代理不受影响。
 
-7. **焦点位移防抖（Debounce）**：
-   若助手连续 3 轮在同一个源文件内进行微小调整且没有新报错，系统判定“焦点未发生实质位移”，自动跳过本轮检索，避免高频网络往返打扰模型注意力。
+### 5. 双向通信与终态
 
-8. **无判定模式（程序化门禁）**：
-   `recallRerankJudge: false` 与 `recallInjectJudge: false` 分别关掉候选重排与注入审查。两者关闭后，每轮召回不产生任何 judge 调用，由两个确定性步骤接管：
-   - **跨库排序**用互易排名融合（RRF）：各库候选按库内名次折算 $1/(k+r)$（$k=60$），避免跨库 raw score 尺度不可比；
-   - **注入门禁**用词法锚点计数：候选必须与查询共享至少 `recallProgrammaticMinSharedTerms` 个实词锚点（长度 ≥3 的英文词、中文双字词，虚词不计），0 表示不过滤。锚点取查询而不是任务上下文：上下文有数万字，任何候选都能撞上一两个词，门禁会失效。实测一次 40 条原始候选的召回，门槛 1 滤掉 29 条零锚点噪音。
+- 父代理用 `write({ path: "agent://<childId>", content })` 纠偏；运行中由 IRC 在边界交付，idle/parked 非隔离 agent 按宿主策略唤醒。
+- 子代理仅在信息能改变父代理下一步时，向 `agent://<actualParentId>` 发一条早期证据/问题。
+- 终稿只作为原生任务结果返回一次；禁止重复总结、`pi.sendUserMessage`、伪造 `role:"user"`、私有轮询或替代 owner sink。
+- 若 IRC 禁用、agent 不可恢复或进程重启导致无法唤醒，报告具体原因；不承诺必达。
 
 ---
 
-## 三、写入管道：Hindsight 原生异步提交 + 离线失败重试
+## 六、内联引擎与结果
 
-Hindsight 服务端处理文本分块、高维向量计算与事实抽取通常需要 5 到 30 秒。若客户端同步等待，会直接触发 omp 宿主设定的工具调用超时（10 秒）。
+### programmatic
 
-### 1. Hindsight 原生异步响应机制
-Hindsight 官方 API 原生支持 `async: true` 参数。当插件调用写入端点（如 `POST /v1/banks/{bank}/memories`）时：
-- 客户端在请求体中带上 `{ async: true }`；
-- Hindsight 服务端仅做基础的格式与权限校验，在数十毫秒内立即返回 HTTP 202 Accepted 以及一个唯一的 `operation_id`（例如 `op-7890`）；
-- 耗时的向量分块和后台归并完全由 Hindsight 服务端自带的后台 Worker 异步处理，客户端无需挂起等待；
-- 插件立刻把操作凭证与虚拟链接（如 `hindsight://vault/operations/op-7890`）返回给 Agent，耗时不到 100 毫秒。
+- 只使用 recall-enabled 的 eligible banks；
+- 有界并发，复用现有 timeout/abort、per-bank tags/`tagsMatch`/types/prefer-observations/budgets；
+- 稳定 RRF、anti-pattern/anchor 策略；
+- 按 `(bankId, factId)` 去重；
+- 明确区分：无匹配、部分库不可用、全部不可用、取消。
 
-### 2. 本地离线重试队列（.omp/retry-queue/）
-在正常的单机运行环境中，不存在复杂的跨进程集群争抢。本地写文件的唯一场景是**网络异常或远端实例离线**：
-- 当 Hindsight 服务暂时挂掉、不可达或返回 5xx 错误时，插件把该写入 Payload 序列化为一个自包含的 JSON 文件暂存到本地 `.omp/retry-queue/`；
-- 插件在后台监听网络恢复，或在下一轮生命周期事件中重新把待重试的 JSON 文件通过 HTTP 补发给服务端；
-- 补发成功后直接删除本地暂存文件。结构极简，没有复杂的分布式状态机或虚假的锁机制。
+显式调用同步返回工具内容/路径；被动成功投递一条 `hindsight.recall` CustomMessage（`role:"custom"`、`attribution:"agent"`），按显示策略可见，进入 owner 会话。
+
+### judge
+
+仅 legacy 车道。使用配置的 eligible banks 做内联排序与 `inject_decision` 门控；显式请求必须区分“判定抑制”与“确实无匹配”。注入门控只影响被动可见性，不改变显式结果。
+
+### fallback
+
+`recallFallback` 默认 `programmatic`，仅在**派发前**原生 task 不可用（缺 manager、缺原生 task、无持久存储、宿主无 IRC 等）时生效。以下情况不得 fallback：
+
+- 宿主策略拒绝或取消；
+- 配置非法/禁用、库禁用、`recallMode:"off"`；
+- judge 被禁止；
+- 任何已经开始的 native job 失败（失败走该 job 自身的交付）。
+
+被动失败只记录/日志一次，不打断主回合；活动调用返回 fallback 原因与实际引擎。
 
 ---
 
-## 四、Tern 专武联动：伴侣窗格的静默视觉渲染
+## 七、写入管道：原生异步 + 离线重试
 
-在终端复用器 Tern 成为主力工作环境的背景下，插件彻底杜绝将长段的 SVG、拓扑图或监控表格直接打印进 Agent 的对话流中（这不仅产生海量上下文噪音，还会持续消耗后续轮次的 Token 费用）。
+Hindsight 的分块、向量化与事实抽取需要数秒到数十秒。插件对写入使用 `async: true`：
 
-### 1. 伴侣窗格（Sidecar Pane）物理隔离
-- 插件在检测到 `TERM_PROGRAM=tern` 时，通过 Tern 原生 IPC 接口与相邻的独立窗格（或悬浮 Block）通信；
-- 所有的图形化资产（`tree.svg` 知识库全景树、`graph.svg` 概念实体拓扑图、论文图表大图预览、以及离线重试队列大盘）全部静默推送到 Tern 伴侣窗格中渲染；
-- Agent 的对话窗格（Transcript）保持纯文本、高代码密度的干净状态，模型对大图完全无感，上下文污染严格为 0。
+1. 客户端提交 payload；
+2. 服务端快速返回 `202 Accepted` 与 `operation_id`；
+3. 工具立即返回回执与 `hindsight://<bank>/operations/<id>`；
+4. 网络中断或远端离线时，payload 序列化到 `.omp/retry-queue/pending/`；
+5. 后台按 PID 隔离重放，成功后删除本地条目；超过 `retryQueueMaxAttempts` 移入 `failed/`。
+
+队列使用原子 rename claim，避免半写文件；损坏条目单独跳过并记录，不阻塞其它条目。队列状态：
+
+`queued → retrying → sent | failed`，`failed` 可手动重试回 `queued`。
+
+主会话负责建库、对齐、队列排空与 UI；子会话/worker/检索子代理只初始化自己的只读客户端，不设置 `mainSessionId`、不排空队列、不 patch 服务端配置、不重置主会话计数。
 
 ---
 
-## 五、失败模式与优雅降级（系统不变量 `INV-7`）
+## 八、失败模式与诊断
 
-系统遵守一条核心铁律：**记忆系统的任何故障，绝不中断 Agent 的主线任务**。
+| 场景 | 行为 | 可见位置 |
+|---|---|---|
+| Hindsight 不可达 | 召回跳过；retain 只入队 | `hindsight://plugin/config`、状态条 |
+| `reflect` 超时/5xx | 明确失败，不伪装成功 | 工具返回值 / `plugin/operations` |
+| judge 不可用（legacy） | 工具报错，不降级猜测 | 工具返回值 |
+| 队列条目损坏 | 跳过该条并记录失败 | `hindsight://plugin/queue` |
+| 重试超限 | 移入 `failed/`，不阻塞新任务 | `hindsight://plugin/queue` |
+| 配置非法 | 插件静止，不注册工具/路由 | 状态条 unhealthy / 发现说明 |
+| 原生 task/job manager/IRC 不可用 | `agent_unavailable` + 实际 fallback 引擎或诊断 | 工具返回值 |
+| 检索子代理尝试再派生 | `block`，返回固定 reason | 子代理工具结果 |
+| 分叉会话不可用 | 精确诊断，不拼装替代摘录 | 工具返回值 / 日志 |
 
-- **远端实例不可达（`hindsight-unreachable`）**：自动 Recall 直接跳过（本轮无记忆注入）；显式 Retain 正常写入本地磁盘队列，待服务恢复后自动重发。状态标记为 `degraded`。
-- **合成推理超时（`reflect-timeout-or-5xx`）**：自动触发二级降级，先降级为知识页关键词搜索，若仍失败降级为简单的观察记录快速 Recall。所有尝试共用 `injectTimeoutMs` 预算，超限即放弃，绝不挂起会话。
-- **队列损坏项（`queue-corrupt-entry`）**：单条损坏文件直接移至 `failed/` 目录，继续消费其他正常条目，管道绝不卡死。
-- **全景自省入口**：所有健康状态与积压指标均可通过 `read hindsight://plugin/status.json`、`read hindsight://plugin/queue` 自由查阅。
+核心铁律：记忆系统的故障绝不中断 Agent 的主线任务；但**拒绝、取消与非法配置也不会通过另一个引擎绕过**。

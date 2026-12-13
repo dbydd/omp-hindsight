@@ -18,6 +18,7 @@ import {
 import type { HindsightHttpClient } from "../src/core/client.ts";
 import { parseConfig } from "../src/core/config.ts";
 import { inputAsStep, type DecomposedStep } from "../src/core/decomposer.ts";
+import type { EngineActionId } from "../src/core/direct.ts";
 import {
   MAX_AMBIGUOUS_CONFIDENCE,
   QUESTION_COPY,
@@ -27,7 +28,6 @@ import {
   type JudgeAnswer,
   type JudgePort,
   type JudgeState,
-  type ResolvedActionId,
   type UnresolvedReason,
 } from "../src/core/judge.ts";
 import { executeToolInput } from "../src/core/ops.ts";
@@ -64,7 +64,8 @@ const ARCHIVE_BANK = {
 };
 
 function configOf(banks: readonly unknown[]): HindsightConfig {
-  const parsed = parseConfig({ baseUrl: BASE_URL, banks }, { role: "main" });
+  // 本套件验证的是 legacy judge 路径：显式把路由模式钉在 judge，直连路由另有 direct-routing。
+  const parsed = parseConfig({ baseUrl: BASE_URL, routingMode: "judge", banks }, { role: "main" });
   if (!parsed.ok) throw new Error(`测试配置应当合法：${JSON.stringify(parsed.problems)}`);
   return parsed.config;
 }
@@ -234,7 +235,7 @@ const FAMILY_KEYWORDS: KeywordTable = [
   ["mental_model", ["心智模型", "mental model", "认知模型"]],
   [
     "operation_view",
-    ["异步任务", "后台任务", "重试队列", "任务", "积压", "进度", "取消", "操作状态", "操作列表"],
+    ["异步任务", "后台任务", "重试队列", "任务", "积压", "进度", "取消", "操作状态", "操作列表", "文档", "document"],
   ],
   ["knowledge_base", ["知识页", "知识库", "目录树", "文件夹", "页面", "wiki", "kb"]],
   [
@@ -253,6 +254,12 @@ const FAMILY_KEYWORDS: KeywordTable = [
       "写进记忆",
       "收录",
       "存档",
+      "写进",
+      "写入",
+      "记一下",
+      "沉淀入库",
+      "save",
+      "store",
       "retain",
     ],
   ],
@@ -264,6 +271,7 @@ const FAMILY_KEYWORDS: KeywordTable = [
       "找出",
       "找一下",
       "回忆",
+      "召回",
       "之前",
       "历史",
       "有没有",
@@ -310,7 +318,10 @@ const KB_ACTION_KEYWORDS: KeywordTable = [
   ],
   ["search", ["搜索", "搜一下", "查找", "检索", "找一下", "哪些页", "有没有关于", "search"]],
   ["get", ["读一下", "读读", "打开", "正文", "全文", "看一下这篇", "内容", "详情", "查看"]],
-  ["page_create", ["新建一篇", "创建知识页", "新建知识页", "建一篇", "新页面", "create"]],
+  [
+    "page_create",
+    ["新建一篇", "新建一页", "创建一页", "创建知识页", "新建知识页", "建一篇", "建一页", "新页面", "create"],
+  ],
   ["page_update", ["更新知识页", "更新页面", "修改", "改名", "重命名", "补充", "更新"]],
   ["page_delete", ["删除知识页", "删除页面", "删掉", "删除", "移除", "delete"]],
   [
@@ -322,7 +333,7 @@ const KB_ACTION_KEYWORDS: KeywordTable = [
 const MM_ACTION_KEYWORDS: KeywordTable = [
   ["list", ["列出", "清单", "有哪些", "全部"]],
   ["get", ["读一下", "读读", "查看", "正文", "内容", "详情", "get"]],
-  ["create", ["新建", "创建", "登记", "建一个", "create"]],
+  ["create", ["新建", "创建", "建立", "登记", "建一个", "记录", "create"]],
   ["refresh", ["刷新", "重建", "重新归纳", "更新一下", "refresh"]],
   ["delete", ["删除", "注销", "删掉", "delete"]],
 ];
@@ -331,6 +342,7 @@ const OPS_ACTION_KEYWORDS: KeywordTable = [
   ["list", ["列出", "列表", "积压", "队列", "有哪些任务", "list"]],
   ["get", ["状态", "进度", "详情", "执行到哪", "失败原因", "get"]],
   ["cancel", ["取消", "撤销", "终止", "cancel"]],
+  ["delete_document", ["文档", "document", "删掉", "删除"]],
 ];
 
 function bestOption(table: KeywordTable, text: string): { option: string; score: number } {
@@ -350,6 +362,16 @@ function bestOption(table: KeywordTable, text: string): { option: string; score:
   }
   return { option, score };
 }
+
+/**
+ * 目标库判据的离线采样：先认完整短名，再认实战采样里的业务别名。
+ * 真模型按 description 选库；这里把同样的语义线索写成可复现的规则，保证套件离线。
+ */
+const BANK_CUES: ReadonlyArray<readonly [RegExp, readonly string[]]> = [
+  [/归档|archive/i, ["archive"]],
+  [/testrole|agent-testrole|工具面|使用经验|探索/i, ["agent-testrole"]],
+  [/vault|论文|SDANet|pnp-corrector/i, ["vault"]],
+];
 
 function answerFor(choice: string, confidence: number): JudgeAnswer {
   return { choice, confidence, probabilities: { [choice]: confidence } };
@@ -379,6 +401,16 @@ function ruleAnswer(
       if (options.familyConfidence !== undefined) {
         return answerFor(family.score > 0 ? family.option : "none", options.familyConfidence);
       }
+      // action_family 的投影里有 has_payload：带正文的入库话术不会因为提到「知识库」被读成检索。
+      const focus = state.focus as Record<string, JsonValue>;
+      if (
+        focus.has_payload === true &&
+        /保存|写入|写进|记一下|记住|记录|沉淀|收录|存档|retain|save|store|write/i.test(command)
+      ) {
+        return answerFor("memory_retain", 0.93);
+      }
+      // 「召回」是检索动词：即使句子里同时出现「记录」也不该落成写入。
+      if (/召回|\brecall\b/i.test(command)) return answerFor("memory_query", 0.93);
       return answerFor(family.score > 0 ? family.option : "none", family.score > 0 ? 0.92 : 0.88);
     }
 
@@ -409,9 +441,14 @@ function ruleAnswer(
 
     case "target_bank": {
       const options_ = Object.keys(question.criteria);
-      const named = options_.find(
-        (bank) => command.includes(bank) || (bank === "archive" && command.includes("归档")),
-      );
+      // 业务别名按固定优先级先判：`test-vault` 里的 `vault` 只是真实 bankId 的一段，
+      // 不能盖过同一句里明确出现的 testrole。
+      for (const [cue, banks] of BANK_CUES) {
+        if (!cue.test(command)) continue;
+        const hit = banks.find((bank) => options_.includes(bank));
+        if (hit !== undefined) return answerFor(hit, 0.9);
+      }
+      const named = options_.find((bank) => command.includes(bank));
       return answerFor(named ?? (options_[0] as string), 0.9);
     }
 
@@ -420,73 +457,18 @@ function ruleAnswer(
   }
 }
 
-let activeCalls = 0;
-const callWaitQueue: (() => void)[] = [];
-const MAX_CONCURRENT_CALLS = 16;
-
-function acquireSlot(): Promise<void> {
-  if (activeCalls < MAX_CONCURRENT_CALLS) {
-    activeCalls++;
-    return Promise.resolve();
-  }
-  const { promise, resolve } = Promise.withResolvers<void>();
-  callWaitQueue.push(resolve);
-  return promise;
-}
-
-function releaseSlot(): void {
-  activeCalls--;
-  if (callWaitQueue.length > 0) {
-    activeCalls++;
-    const next = callWaitQueue.shift()!;
-    next();
-  }
-}
-
-
-async function callSystemOne(
-  state: JudgeState,
-  questions: Record<string, ChoiceQuestion>,
-): Promise<Record<string, JudgeAnswer>> {
-  await acquireSlot();
-  try {
-  const res = await fetch("http://127.0.0.1:3425/v1/systemone", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: "group/decider",
-      state,
-      questions,
-    }),
-  });
-  if (!res.ok) {
-    const err = await res.text();
-    throw new Error(`System One 调用失败（${res.status}）：${err}`);
-  }
-  const data = (await res.json()) as {
-    answers: Record<string, { choice: string; confidence: number; probabilities: Record<string, number> }>;
-  };
-  return data.answers;
-  } finally {
-    releaseSlot();
-  }
-}
-
-function systemOneJudge(options: JudgeOptions): JudgePort {
+/**
+ * 离线判定端口：用规则表模拟 System One 的信息面——只看 `state` 与当轮选项。
+ * 外部 SystemOne HTTP 套件在 tests/decision-unit.test.ts，独立且按需启用。
+ */
+function ruleJudge(options: JudgeOptions): JudgePort {
   return async (state, questions) => {
-    for (const questionId of Object.keys(questions)) {
+    const answers: Record<string, JudgeAnswer> = {};
+    for (const [questionId, question] of Object.entries(questions)) {
       options.captures.push({ questionId, state });
+      answers[questionId] = ruleAnswer(questionId, state, question, options);
     }
-    if (options.familyConfidence !== undefined && questions.action_family !== undefined) {
-      return {
-        action_family: {
-          choice: "memory_query",
-          confidence: options.familyConfidence,
-          probabilities: { memory_query: options.familyConfidence, none: 1 - options.familyConfidence },
-        },
-      };
-    }
-    return callSystemOne(state, questions);
+    return answers;
   };
 }
 
@@ -501,7 +483,7 @@ interface Sample {
   readonly target?: string;
   /** 槽位提取器返回的值；没有提取器的动作会判为缺参。 */
   readonly slots?: Readonly<Record<string, unknown>>;
-  readonly expectedAction?: ResolvedActionId;
+  readonly expectedAction?: EngineActionId;
   readonly expectedUnresolved?: UnresolvedReason;
   readonly expectedHint?: string;
   readonly expectedBank?: string;
@@ -591,7 +573,7 @@ async function verifySample(sample: Sample): Promise<void> {
   };
   const step: DecomposedStep = inputAsStep(input);
   const captures: Capture[] = [];
-  const judge = systemOneJudge({ captures, familyConfidence: sample.familyConfidence });
+  const judge = ruleJudge({ captures, familyConfidence: sample.familyConfidence });
 
   const decision = await decideAction(step, config.banks, env, judge, QUESTION_COPY);
 
@@ -602,7 +584,7 @@ async function verifySample(sample: Sample): Promise<void> {
   } else {
     expect(decision.status).toBe("resolved");
     if (decision.status !== "resolved") return;
-    expect(decision.action).toBe(sample.expectedAction as ResolvedActionId);
+    expect(decision.action).toBe(sample.expectedAction as EngineActionId);
     expect(decision.confidence).toBeGreaterThanOrEqual(MAX_AMBIGUOUS_CONFIDENCE);
     if (sample.expectedBank !== undefined) expect(decision.bank).toBe(sample.expectedBank);
   }

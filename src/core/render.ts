@@ -11,7 +11,7 @@ import type {
   KnowledgePageResponse,
   MentalModelResponse,
 } from "@vectorize-io/hindsight-client";
-import { buildPath, type LocalFileResolution } from "./paths.ts";
+import { buildPath, buildUrl, type LocalFileResolution } from "./paths.ts";
 import type { QueuedRetry, QueueSnapshot } from "./queue.ts";
 import type { ChunkView, MemoryDetail, OperationStatus } from "./types.ts";
 
@@ -19,6 +19,33 @@ const ATTACHMENT_PLACEHOLDER = /⟦hs-att:([^⟧]+)⟧/g;
 
 /** retain 时由插件写回正文的附件引用：alt 是原始图注，链接目标是附件门牌。 */
 const AUTHORED_ATTACHMENT_REFERENCE = /!\[[^\]]*\]\(\s*hindsight:\/\/[^/\s)]+\/attachments\/([^/\s)]+?)(?:\.[A-Za-z0-9]+)?\s*\)/g;
+
+/** 常见媒体类型 → 附件门牌后缀；未知类型按二进制文件处理。 */
+const ATTACHMENT_EXTENSIONS: ReadonlyArray<readonly [string, string]> = [
+  ["image/png", ".png"],
+  ["image/jpeg", ".jpg"],
+  ["image/gif", ".gif"],
+  ["image/webp", ".webp"],
+  ["image/svg+xml", ".svg"],
+  ["image/avif", ".avif"],
+  ["image/heic", ".heic"],
+  ["application/pdf", ".pdf"],
+  ["audio/mpeg", ".mp3"],
+  ["audio/wav", ".wav"],
+  ["video/mp4", ".mp4"],
+];
+
+export function attachmentExtension(mediaType: string | null | undefined): string {
+  // 响应头可能带 `; charset=...`，后缀只看主类型。
+  const normalized = (mediaType ?? "").toLowerCase().split(";")[0]?.trim() ?? "";
+  for (const [type, extension] of ATTACHMENT_EXTENSIONS) {
+    if (normalized === type) return extension;
+  }
+  if (normalized.startsWith("image/")) {
+    return `.${normalized.slice("image/".length).replace(/[^a-z0-9]/g, "") || "png"}`;
+  }
+  return ".bin";
+}
 
 /**
  * 文档正文里的附件占位符 → 图片引用。占位符原位保留语义，不重排文本。
@@ -45,6 +72,148 @@ export function renderAttachments(text: string, bank: string): string {
 }
 
 // ─────────────────────────────────────────────────────────────
+// 召回：卡片/表格 + 证据链 + 翻页
+// ─────────────────────────────────────────────────────────────
+
+export interface RecallAttachmentView {
+  readonly id: string;
+  readonly filename?: string | null;
+  readonly mediaType?: string | null;
+}
+
+export interface RecallEntryView {
+  readonly id: string;
+  readonly text: string;
+  readonly type?: string | null;
+  readonly date?: string | null;
+  readonly documentId?: string | null;
+  readonly chunkId?: string | null;
+  readonly attachments?: readonly RecallAttachmentView[] | null;
+}
+
+export interface RecallListRenderInput {
+  readonly bank: string;
+  readonly query: string;
+  readonly note: string;
+  readonly items: readonly RecallEntryView[];
+  /** 服务端本次返回的结果总数（不是库内全部事实数）。 */
+  readonly total: number;
+  readonly offset: number;
+  readonly limit: number;
+  readonly selfUrl: string;
+  readonly nextUrl?: string | null;
+  readonly prevUrl?: string | null;
+  readonly scope?: string | null;
+}
+
+function tableCell(text: string, limit = 120): string {
+  const flattened = text.replace(/\s+/g, " ").trim();
+  const clipped = flattened.length > limit ? `${flattened.slice(0, limit)}…` : flattened;
+  return clipped.replace(/\|/g, "\\|");
+}
+
+export function renderRecallList(input: RecallListRenderInput): string {
+  const { bank, query, note, items, total, offset, limit, selfUrl } = input;
+  const lines = [
+    `# 召回：${query}`,
+    "",
+    `- Bank: \`${bank}\``,
+    `- 命中：${total} 条（本次显示 ${items.length} 条，offset ${offset}，limit ${limit}）`,
+    `- 说明：${note}`,
+    `- 本页：\`${selfUrl}\``,
+  ];
+  if (input.scope !== null && input.scope !== undefined && input.scope.length > 0) {
+    lines.push(`- 范围：${input.scope}`);
+  }
+  lines.push("");
+
+  if (items.length === 0) {
+    lines.push("_没有命中的事实。_", "", "## 继续");
+  } else {
+    lines.push("| Fact | 类型 | 日期 | 证据链 |", "| --- | --- | --- | --- |");
+    for (const item of items) {
+      const factPath = buildPath(":bank/facts/:id", { bank, id: item.id });
+      const evidence: string[] = [];
+      if (item.chunkId !== null && item.chunkId !== undefined && item.chunkId.length > 0) {
+        evidence.push(`[\`chunk\`](${buildPath(":bank/chunks/:id", { bank, id: item.chunkId })})`);
+      }
+      if (item.documentId !== null && item.documentId !== undefined && item.documentId.length > 0) {
+        evidence.push(`[\`doc\`](${buildPath(":bank/documents/:doc", { bank, doc: item.documentId })})`);
+      }
+      for (const attachment of item.attachments ?? []) {
+        const extension = attachmentExtension(attachment.mediaType);
+        evidence.push(
+          `[\`att:${attachment.id}\`](${buildPath(":bank/attachments/:id", { bank, id: `${attachment.id}${extension}` })})`,
+        );
+      }
+      lines.push(
+        `| [\`${item.id}\`](${factPath}) ${tableCell(item.text)} | ${item.type ?? "unknown"} | ${item.date ?? "—"} | ${
+          evidence.length === 0 ? "—" : evidence.join(" · ")
+        } |`,
+      );
+    }
+    lines.push("");
+    if (input.prevUrl !== null && input.prevUrl !== undefined) lines.push(`- [上一页](${input.prevUrl})`);
+    if (input.nextUrl !== null && input.nextUrl !== undefined) lines.push(`- [下一页](${input.nextUrl})`);
+    lines.push("## 继续");
+  }
+  lines.push(
+    `- 换关键词：\`${buildUrl(":bank/recall", { bank }, { query: "<关键词>" })}\``,
+    `- 只看观测：\`${buildUrl(":bank/observations", { bank }, { query: "<关键词>" })}\``,
+    `- 浏览文档：\`${buildUrl(":bank/documents", { bank }, { query: "<关键词>" })}\``,
+    `- Bank 根：\`${buildPath(":bank", { bank })}\``,
+  );
+  lines.push("");
+  return lines.join("\n");
+}
+
+// ─────────────────────────────────────────────────────────────
+// 错误与缺口：统一的诊断页，永远给出下一步
+// ─────────────────────────────────────────────────────────────
+
+export interface ResourceErrorRenderInput {
+  readonly title: string;
+  readonly path: string;
+  /** 已确认的事实，例如 404 响应或标识符格式问题。 */
+  readonly detail: string;
+  readonly nextSteps?: readonly string[];
+}
+
+export function renderResourceError(input: ResourceErrorRenderInput): string {
+  const lines = [`# ${input.title}`, "", `- 目标：\`${input.path}\``, `- ${input.detail}`];
+  if (input.nextSteps !== undefined && input.nextSteps.length > 0) {
+    lines.push("", "## 下一步", ...input.nextSteps.map((step) => `- ${step}`));
+  }
+  return lines.join("\n");
+}
+
+export interface ResourceGapRenderInput {
+  readonly path: string;
+  readonly endpoint: string;
+  readonly gap: string;
+  readonly alternatives?: readonly string[];
+}
+
+/** 缺口是“端点没封装”，不是“数据不存在”：端点、原因、替代入口分开写。 */
+export function renderResourceGap(input: ResourceGapRenderInput): string {
+  return [
+    `# 暂不可读：${input.path}`,
+    "",
+    `- 服务端端点：\`${input.endpoint}\``,
+    `- 缺口：${input.gap}`,
+    `- 可用替代：`,
+    ...(input.alternatives !== undefined && input.alternatives.length > 0
+      ? input.alternatives.map((alternative) => `  - ${alternative}`)
+      : ["  - 暂无替代入口。"]),
+    "",
+    "## 导航",
+    "",
+    "- 资源树：`hindsight://`",
+    "- 召回模板：`hindsight://<bank>/recall?query=<关键词>`",
+  ].join("\n");
+}
+
+// ─────────────────────────────────────────────────────────────
 // 文档与分块
 // ─────────────────────────────────────────────────────────────
 
@@ -63,6 +232,7 @@ export interface DocumentListRenderInput {
   readonly total: number;
   readonly limit: number;
   readonly offset: number;
+  /** 旧拼写 `q` 与 `query` 等价；生成链接统一用 `query`，原生 read 不会剥掉它。 */
   readonly q?: string;
 }
 
@@ -98,14 +268,30 @@ export function renderDocumentList(input: DocumentListRenderInput): string {
     }
   }
 
-  if (offset + limit < total) {
-    const nextOffset = offset + limit;
-    const nextQuery = new URLSearchParams();
-    if (q !== undefined && q.length > 0) nextQuery.set("q", q);
-    nextQuery.set("limit", String(limit));
-    nextQuery.set("offset", String(nextOffset));
-    const nextPath = `${buildPath(":bank/documents", { bank })}?${nextQuery.toString()}`;
-    lines.push("", `[Next Page](${nextPath}) (offset ${nextOffset})`);
+  if (items.length > 0) {
+    lines.push(
+      "",
+      "## 深搜",
+      "",
+      `- 精确文档：直接读文档门牌（id 可含目录，例如 \`2026-03/notes.md\`）。`,
+      `- 带查询：\`${buildUrl(":bank/documents", { bank }, { query: "<关键词>", limit })}\`（\`q\` 与 \`query\` 两种拼写都接受，原生 \`read\` 原样透传）。`,
+      `- 语义召回：\`${buildUrl(":bank/recall", { bank }, { query: "<关键词>" })}\`。`,
+    );
+  }
+
+  if (offset > 0 || offset + limit < total) {
+    lines.push("", "## 翻页");
+    if (offset > 0) {
+      const prevOffset = Math.max(0, offset - limit);
+      const prev = buildUrl(":bank/documents", { bank }, { query: q, limit, offset: prevOffset });
+      lines.push(`- [上一页](${prev})（offset ${prevOffset}）`);
+    }
+    if (offset + limit < total) {
+      const nextOffset = offset + limit;
+      const next = buildUrl(":bank/documents", { bank }, { query: q, limit, offset: nextOffset });
+      lines.push(`- [下一页](${next})（offset ${nextOffset}）`);
+    }
+    lines.push(`- 当前页：\`${buildUrl(":bank/documents", { bank }, { query: q, limit, offset })}\``);
   }
 
   lines.push("");
@@ -137,6 +323,31 @@ export function renderDocument(input: DocumentRenderInput): string {
   if (document.tags !== undefined && document.tags.length > 0) {
     lines.push(`- Tags: ${document.tags.join(", ")}`);
   }
+  lines.push(
+    `- Chunks: \`${buildUrl(":bank/documents/:doc/chunks", { bank, doc: document.id }, { limit: 50, offset: 0 })}\``,
+  );
+
+  const attachments = document.attachments ?? [];
+  if (attachments.length > 0) {
+    lines.push("", "## Attachments", "");
+    for (const attachment of attachments) {
+      const extension = attachmentExtension(attachment.media_type);
+      const path = buildPath(":bank/attachments/:id", { bank, id: `${attachment.id}${extension}` });
+      const name = attachment.filename === null || attachment.filename === undefined ? "" : ` (${attachment.filename})`;
+      lines.push(
+        `- [\`${attachment.id}${extension}\`](${path})${name} — ${attachment.media_type} · ${attachment.byte_size} bytes`,
+      );
+    }
+  }
+
+  lines.push(
+    "",
+    "## 深搜",
+    "",
+    `- 文档列表：\`${buildUrl(":bank/documents", { bank }, { query: "<关键词>" })}\``,
+    `- 语义召回：\`${buildUrl(":bank/recall", { bank }, { query: "<关键词>" })}\``,
+    `- Bank 根：\`${buildPath(":bank", { bank })}\``,
+  );
 
   lines.push("", "---", "");
   lines.push(
@@ -161,6 +372,7 @@ export function renderChunk(input: ChunkRenderInput): string {
     `- Chunk: \`${chunk.chunk_id}\``,
     `- Path: \`${buildPath(":bank/chunks/:id", { bank, id: chunk.chunk_id })}\``,
     `- Document: \`${buildPath(":bank/documents/:doc", { bank, doc: chunk.document_id })}\``,
+    `- Document chunks: \`${buildUrl(":bank/documents/:doc/chunks", { bank, doc: chunk.document_id }, { limit: 50, offset: 0 })}\``,
     `- Created: ${chunk.created_at}`,
     `- Truncated: ${chunk.truncated === true}`,
     "",
@@ -177,6 +389,9 @@ export interface ChunkListRenderInput {
   readonly chunks: readonly ChunkView[];
   /** 服务端返回的总数，大于 chunks.length 时提示截断。 */
   readonly total?: number;
+  /** 服务端分页游标；缺省按“从 0 开始的完整列表”渲染。 */
+  readonly offset?: number;
+  readonly limit?: number;
 }
 
 export function renderChunkList(input: ChunkListRenderInput): string {
@@ -202,6 +417,30 @@ export function renderChunkList(input: ChunkListRenderInput): string {
       );
     }
   }
+
+  const offset = input.offset ?? 0;
+  const limit = input.limit ?? chunks.length;
+  const pageTotal = input.total ?? chunks.length;
+  if (offset > 0 || offset + limit < pageTotal) {
+    lines.push("", "## 翻页");
+    if (offset > 0) {
+      const prevOffset = Math.max(0, offset - limit);
+      lines.push(
+        `- [上一页](${buildUrl(":bank/documents/:doc/chunks", { bank, doc: documentId }, { limit, offset: prevOffset })})（offset ${prevOffset}）`,
+      );
+    }
+    if (offset + limit < pageTotal) {
+      const nextOffset = offset + limit;
+      lines.push(
+        `- [下一页](${buildUrl(":bank/documents/:doc/chunks", { bank, doc: documentId }, { limit, offset: nextOffset })})（offset ${nextOffset}）`,
+      );
+    }
+  }
+  lines.push(
+    "",
+    `- 文档：\`${buildPath(":bank/documents/:doc", { bank, doc: documentId })}\``,
+    `- 稳定分块叶：用上表的 \`chunks/<序号>\` 门牌；序号是服务端 \`chunk_index\`，不是列表偏移。`,
+  );
   lines.push("");
   return lines.join("\n");
 }
@@ -240,6 +479,18 @@ export function renderMemory(input: MemoryRenderInput): string {
   if (memory.chunk_id !== null && memory.chunk_id !== undefined) {
     lines.push(`- Chunk: \`${buildPath(":bank/chunks/:id", { bank, id: memory.chunk_id })}\``);
   }
+  if (memory.chunk_id !== null && memory.chunk_id !== undefined) {
+    lines.push(
+      "- 证据链：`fact` → `chunk` → `document`；沿上面三门牌逐级核对原文与日期。",
+    );
+  }
+  lines.push(
+    "",
+    "## 深搜",
+    "",
+    `- 同库召回：\`${buildUrl(":bank/recall", { bank }, { query: "<关键词>" })}\``,
+    `- Bank 根：\`${buildPath(":bank", { bank })}\``,
+  );
   lines.push("", "---", "", memory.text ?? "", "");
   return lines.join("\n");
 }

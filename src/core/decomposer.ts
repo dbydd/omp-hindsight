@@ -6,7 +6,7 @@
  * 切法永远只做物理分离：正文原样搬进 `payload`，一个字都不改写。
  */
 
-import type { HindsightToolInput } from "./types.ts";
+import type { LegacyIntentInput } from "./types.ts";
 
 export interface DecomposedStep {
   /** 简短、单一聚焦的操作指令；不再包含代码正文或长篇草稿。 */
@@ -41,7 +41,7 @@ const CODE_BLOCK = /```[\s\S]*?```/g;
 /** 每段指令首尾的标点去掉；正文（payload）不动。 */
 const EDGE_PUNCTUATION = /^[\s,，.。、:：]+|[\s,，.。、:：]+$/g;
 
-export function isFastPath(input: HindsightToolInput): boolean {
+export function isFastPath(input: LegacyIntentInput): boolean {
   // 载荷已经物理分家：指令本身就是一句纯命令，没有可切的正文。
   if (input.file !== undefined || input.content !== undefined) return true;
 
@@ -52,7 +52,7 @@ export function isFastPath(input: HindsightToolInput): boolean {
 }
 
 /** 工具输入本身作为一步：门禁判决、快速通道、单步回退都从这里取。 */
-export function inputAsStep(input: HindsightToolInput): DecomposedStep {
+export function inputAsStep(input: LegacyIntentInput): DecomposedStep {
   return {
     command: input.intent.trim(),
     payload: input.content ?? null,
@@ -61,7 +61,7 @@ export function inputAsStep(input: HindsightToolInput): DecomposedStep {
   };
 }
 
-export async function decomposeInput(input: HindsightToolInput, port?: DecomposerPort): Promise<DecomposedStep[]> {
+export async function decomposeInput(input: LegacyIntentInput, port?: DecomposerPort): Promise<DecomposedStep[]> {
   if (port !== undefined) {
     const steps = normalizeSteps(await port(input.intent));
     if (steps.length > 0) return attachInput(steps, input);
@@ -91,7 +91,7 @@ function normalizeSteps(steps: readonly DecomposedStep[]): DecomposedStep[] {
  * target 对每一步都成立：它的库段就是用户指定的库，路径段只有需要 id 的那一步会用；
  * 不覆盖解构器已经给出的 target。
  */
-function attachInput(steps: DecomposedStep[], input: HindsightToolInput): DecomposedStep[] {
+function attachInput(steps: DecomposedStep[], input: LegacyIntentInput): DecomposedStep[] {
   const inputTarget = input.target ?? null;
   const withTargets =
     inputTarget === null ? steps : steps.map((step) => (step.target === null ? { ...step, target: inputTarget } : step));
@@ -108,7 +108,7 @@ function attachInput(steps: DecomposedStep[], input: HindsightToolInput): Decomp
  * 围栏里的内容整块进最后一步的 `payload`；切不出一段有效指令时保持原样一步，
  * 宁可让 judge 看到原文，也不丢用户写的东西。
  */
-function splitLocally(input: HindsightToolInput): DecomposedStep[] {
+function splitLocally(input: LegacyIntentInput): DecomposedStep[] {
   const target = input.target ?? null;
   const payloads: string[] = [];
   const withoutBlocks = input.intent.replace(CODE_BLOCK, (block) => {

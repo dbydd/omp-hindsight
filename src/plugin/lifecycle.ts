@@ -1,242 +1,443 @@
 /**
- * 生命周期装配：会话开始时按磁盘配置拉起运行时与状态条，按 `recallTriggers` 决定的触发点做自适应 recall，
- * 压缩后清掉防抖与节流状态并重放离线队列，退出时停掉运行时与挂件。
- *
- * 触发点里 `turn-end` 才是长时间会话的主力：agent 常常一干就是一小时，
- * 只在开头注入一次，等于让后半程带着开工时的记忆干活。
- *
- * 所有自动路径遵守 INV-7：失败只记一条 warn，绝不把异常抛进宿主。
+ * Session-scoped lifecycle assembly. Default passive recall is post-compaction only;
+ * start, switch, context and turn-end do not retrieve or remind unless explicitly enabled.
  */
 
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { CustomMessagePayload, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { CustomMessagePayload, ExtensionAPI, ExtensionContext, SessionCompactEvent } from "@oh-my-pi/pi-coding-agent";
 import { getBuiltinPromptPack, loadPromptPack } from "../core/prompt-pack.ts";
 import type { QueueRunReport } from "../core/queue.ts";
 import type { HindsightConfig } from "../core/types.ts";
 import {
   DebounceTracker,
   buildAdaptiveRecallQuery,
-  performAdaptiveRecall,
   type LastTurn,
   type RecallTurnSample,
 } from "./recall.ts";
+import { isRecallSubagent } from "./recall-host.ts";
+import type { RecallService } from "./recall-service.ts";
 import {
   HindsightPluginRuntime,
-  getRuntime,
+  bindRuntime,
   loadConfig,
   probeRuntime,
+  runtimeFor,
   setRuntime,
   setRuntimeLogger,
   stopRuntime,
+  unbindRuntime,
+  type ConfigDiscovery,
 } from "./runtime.ts";
-import { applyPromptPack, createJudgePort } from "./tool.ts";
+import { applyPromptPack } from "./tool.ts";
 import { attachStatus, type SheetHost } from "./ui/index.ts";
-
-let detachStatus: (() => void) | undefined;
-/** 未装配前为 undefined：没有配置就没有防抖窗口，也不用编一个数字占位。 */
-let debounce: DebounceTracker | undefined;
-/** 召回机会计数，不是宿主轮次计数（见 `passRecallGate`）。 */
-let turns = 0;
-let lastRecallAt = 0;
-/** 本会话已注入次数：进注入判定，用来识别「这些记忆模型早就在用了」。 */
-let injectedThisSession = 0;
-/** 本会话已注入过的记忆 id：同一份结论重复注入只会挤掉新信息。 */
-const injectedIds = new Set<string>();
 
 interface TurnRecallCacheEntry {
   readonly message: CustomMessagePayload;
   readonly timestamp: number;
 }
 
-let turnCache: { readonly key: string; readonly entry: TurnRecallCacheEntry } | undefined;
-
-function getCachedRecall(key: string, ttlMs = 60000): CustomMessagePayload | undefined {
-  if (turnCache === undefined || turnCache.key !== key) return undefined;
-  if (Date.now() - turnCache.entry.timestamp > ttlMs) {
-    turnCache = undefined;
-    return undefined;
-  }
-  return turnCache.entry.message;
+interface SessionRecallState {
+  debounce?: DebounceTracker;
+  turns: number;
+  lastRecallAt: number;
+  injectedThisSession: number;
+  readonly injectedIds: Set<string>;
+  cache?: { readonly key: string; readonly entry: TurnRecallCacheEntry };
+  detachStatus?: () => void;
 }
 
-function setCachedRecall(key: string, message: CustomMessagePayload): void {
-  turnCache = { key, entry: { message, timestamp: Date.now() } };
+const states = new Map<string, SessionRecallState>();
+
+interface ActiveSession {
+  readonly sessionId: string;
+  readonly sessionFile: string | undefined;
+  readonly runtime: HindsightPluginRuntime | undefined;
 }
 
-/**
- * 菜单与生命周期共用的宿主动作。装配交给这里，是因为运行时只有一个单例，
- * 而 UI 只是它的两个视图——反过来让 UI 自己造运行时，就会出现两个运行时。
- */
-export const lifecycleHost: SheetHost = { startRuntime, drainRetryQueue };
+function sessionId(ctx: ExtensionContext): string {
+  return ctx.sessionManager.getSessionId() ?? ctx.sessionManager.getSessionFile() ?? ctx.agent.id;
+}
 
-/** 读取磁盘配置并（重新）装配运行时；配置缺失、非法或 enabled=false 时拆掉运行时并返回 undefined。 */
-export async function startRuntime(ctx: ExtensionContext): Promise<HindsightPluginRuntime | undefined> {
-  const discovery = await loadConfig(ctx.cwd, ctx.agent.name);
-  if (discovery.status !== "ok" || !discovery.config.enabled) {
-    stopRuntime();
-    applyPromptPack(getBuiltinPromptPack());
+function stateFor(ctx: ExtensionContext, create: boolean): SessionRecallState | undefined {
+  const id = sessionId(ctx);
+  const existing = states.get(id);
+  if (existing !== undefined || !create) return existing;
+  const state: SessionRecallState = {
+    turns: 0,
+    lastRecallAt: 0,
+    injectedThisSession: 0,
+    injectedIds: new Set(),
+  };
+  states.set(id, state);
+  return state;
+}
+
+function clearStateById(id: string | undefined): void {
+  if (id === undefined) return;
+  const state = states.get(id);
+  if (state === undefined) return;
+  state.detachStatus?.();
+  states.delete(id);
+}
+
+function clearState(ctx: ExtensionContext): void {
+  clearStateById(sessionId(ctx));
+}
+
+function resetState(state: SessionRecallState): void {
+  state.turns = 0;
+  state.lastRecallAt = 0;
+  state.injectedThisSession = 0;
+  state.injectedIds.clear();
+  state.cache = undefined;
+  state.debounce?.reset();
+}
+
+function cached(state: SessionRecallState, key: string): CustomMessagePayload | undefined {
+  if (state.cache?.key !== key) return undefined;
+  if (Date.now() - state.cache.entry.timestamp > 60_000) {
+    state.cache = undefined;
     return undefined;
   }
-  const promptPack = loadPromptPack({ cwd: ctx.cwd, promptPack: discovery.config.promptPack });
-  const runtime = new HindsightPluginRuntime({
+  return state.cache.entry.message;
+}
+
+function remember(state: SessionRecallState, key: string, message: CustomMessagePayload): void {
+  state.cache = { key, entry: { message, timestamp: Date.now() } };
+}
+
+function recordInjected(state: SessionRecallState, message: CustomMessagePayload): void {
+  if (typeof message === "string") return;
+  const details = message.details as { facts?: readonly { id?: unknown }[] } | undefined;
+  for (const fact of details?.facts ?? []) {
+    if (typeof fact.id === "string" && fact.id.length > 0) state.injectedIds.add(fact.id);
+  }
+}
+
+function mainIdentity(ctx: ExtensionContext): boolean {
+  return ctx.agent.kind === "main" && ctx.agent.depth === 0 && !isRecallSubagent(ctx);
+}
+
+function runtimeFromDiscovery(discovery: ConfigDiscovery & { status: "ok" }, ctx: ExtensionContext): HindsightPluginRuntime {
+  return new HindsightPluginRuntime({
     config: discovery.config,
     cwd: ctx.cwd,
     paths: discovery.paths,
     loaded: discovery.loaded,
-    mainSessionId: ctx.sessionManager.getSessionId(),
-    promptPack,
+    mainSessionId: ctx.agent.kind === "main" ? ctx.sessionManager.getSessionId() : null,
+    sessionFile: ctx.sessionManager.getSessionFile(),
+    agentId: ctx.agent.id,
+    agentKind: ctx.agent.kind,
+    readOnly: ctx.agent.kind === "sub",
+    promptPack: loadPromptPack({ cwd: ctx.cwd, promptPack: discovery.config.promptPack }),
   });
+}
+
+/** Read config and rebuild only this caller's runtime. Children always receive a read-only view. */
+export async function startRuntime(ctx: ExtensionContext, pi?: ExtensionAPI): Promise<HindsightPluginRuntime | undefined> {
+  if (ctx.agent.kind !== "main") return runtimeFor(ctx);
+  const discovery = await loadConfig(ctx.cwd, ctx.agent.name);
+  if (discovery.status !== "ok" || !discovery.config.enabled) {
+    const previous = runtimeFor(ctx);
+    unbindRuntime(ctx, previous);
+    // `stopRuntime(undefined)` would clear every session's binding; only retire a real instance.
+    if (previous !== undefined) stopRuntime(previous);
+    applyPromptPack(getBuiltinPromptPack(), pi);
+    return undefined;
+  }
+  const runtime = runtimeFromDiscovery(discovery, ctx);
+  bindRuntime(ctx, runtime);
   setRuntime(runtime);
-  applyPromptPack(promptPack);
-  // 建库模板与配置对齐同样在后台跑：启动路径不为远端往返等待。
-  void runtime.alignBanks();
-  // 探测只更新 runtime.status：状态条下一帧就会读到，本轮请求不为它等待。
-  void probeRuntime(runtime);
+  applyPromptPack(runtime.promptPack, pi);
   return runtime;
 }
 
-/** 重放 `.omp/retry-queue` 里的暂存条目；运行时未装配返回 null，其余错误抛给调用方。 */
-export async function drainRetryQueue(): Promise<QueueRunReport | null> {
-  const runtime = getRuntime();
-  if (runtime === undefined) return null;
+/** Queue maintenance is explicitly caller-scoped and never selects another parent's singleton. */
+export async function drainRetryQueue(ctx: ExtensionContext): Promise<QueueRunReport | null> {
+  const runtime = runtimeFor(ctx);
+  if (runtime === undefined || runtime.readOnly) return null;
   return runtime.queue.process(runtime.client);
 }
 
-export function registerLifecycle(pi: ExtensionAPI): void {
+/** Menu and lifecycle share assembly without making UI own runtime state. */
+export const lifecycleHost: SheetHost = {
+  startRuntime: (ctx) => startRuntime(ctx),
+  drainRetryQueue: (ctx) => drainRetryQueue(ctx),
+};
+
+/** pi-bound assembly for one registration; never falls back to the module-level "latest" binding. */
+export function createLifecycleHost(pi: ExtensionAPI): SheetHost {
+  return {
+    startRuntime: (ctx) => startRuntime(ctx, pi),
+    drainRetryQueue: (ctx) => drainRetryQueue(ctx),
+  };
+}
+
+type LifecycleLogger = ExtensionAPI["logger"];
+
+function attach(ctx: ExtensionContext, host: SheetHost, state: SessionRecallState, logger: LifecycleLogger): void {
+  if (!ctx.hasUI || !mainIdentity(ctx)) return;
+  state.detachStatus?.();
+  try {
+    state.detachStatus = attachStatus(ctx, host);
+  } catch (error) {
+    logger.warn("hindsight.lifecycle.widget_failed", { error: describe(error) });
+  }
+}
+
+function backgroundMaintenance(pi: ExtensionAPI, runtime: HindsightPluginRuntime): void {
+  void probeRuntime(runtime).catch((error) => pi.logger.warn("hindsight.lifecycle.probe_failed", { error: describe(error) }));
+  void runtime.alignBanks().catch((error) => pi.logger.warn("hindsight.lifecycle.align_failed", { error: describe(error) }));
+  void runtime.queue.process(runtime.client).then(() => undefined).catch((error) => pi.logger.warn("hindsight.lifecycle.drain_failed", { error: describe(error) }));
+}
+
+async function startChild(ctx: ExtensionContext, pi: ExtensionAPI): Promise<void> {
+  // Children may inherit an exact parent view, but never main-only identity or writes.
+  const parent = runtimeFor(ctx);
+  if (parent !== undefined) {
+    const runtime = new HindsightPluginRuntime({
+      config: parent.config,
+      cwd: ctx.cwd,
+      paths: parent.paths,
+      loaded: parent.loaded,
+      sessionFile: ctx.sessionManager.getSessionFile(),
+      agentId: ctx.agent.id,
+      agentKind: "sub",
+      readOnly: true,
+      promptPack: parent.promptPack,
+    });
+    bindRuntime(ctx, runtime);
+    return;
+  }
+  try {
+    const discovery = await loadConfig(ctx.cwd, ctx.agent.name);
+    if (discovery.status !== "ok" || !discovery.config.enabled) return;
+    bindRuntime(ctx, runtimeFromDiscovery(discovery, ctx));
+  } catch (error) {
+    pi.logger.warn("hindsight.lifecycle.child_start_failed", { error: describe(error) });
+  }
+}
+
+function isMainHook(ctx: ExtensionContext): boolean {
+  return mainIdentity(ctx);
+}
+
+export function registerLifecycle(pi: ExtensionAPI, recall?: RecallService): void {
   setRuntimeLogger(pi.logger);
+  const host = createLifecycleHost(pi);
+  let active: ActiveSession | undefined;
+
+  function retireSession(id: string, runtime: HindsightPluginRuntime | undefined, file: string | null | undefined): void {
+    recall?.retire(id);
+    clearStateById(id);
+    if (runtime === undefined) return;
+    // A child can resolve its parent's runtime; never tear down a session this registration does not own.
+    if (runtime.mainSessionId !== id && runtime.owner.agentId !== id && runtime.mainSessionFile !== file) return;
+    unbindRuntime({ sessionId: id, sessionFile: file ?? undefined, cwd: runtime.cwd }, runtime);
+    stopRuntime(runtime);
+  }
+
+  function retireActive(): ActiveSession | undefined {
+    const previous = active;
+    active = undefined;
+    if (previous !== undefined) retireSession(previous.sessionId, previous.runtime, previous.sessionFile);
+    return previous;
+  }
+
+  /** The switch hook's ctx already belongs to the new session; only this registration's own runtime is torn down. */
+  function retirePrevious(ctx: ExtensionContext, previousSessionFile: string | undefined): void {
+    if (retireActive() !== undefined) return;
+    if (previousSessionFile === undefined) return;
+    const runtime = runtimeFor({ cwd: ctx.cwd, sessionFile: previousSessionFile });
+    if (runtime?.mainSessionId == null) return;
+    retireSession(runtime.mainSessionId, runtime, runtime.mainSessionFile ?? previousSessionFile);
+  }
+
+  async function startMain(ctx: ExtensionContext): Promise<void> {
+    clearState(ctx);
+    const state = stateFor(ctx, true)!;
+    try {
+      const runtime = await startRuntime(ctx, pi);
+      active = { sessionId: sessionId(ctx), sessionFile: ctx.sessionManager.getSessionFile(), runtime };
+      if (runtime === undefined) return;
+      state.debounce = new DebounceTracker(runtime.config.recallDebounceTurns);
+      attach(ctx, host, state, pi.logger);
+      if (mainIdentity(ctx)) backgroundMaintenance(pi, runtime);
+    } catch (error) {
+      pi.logger.warn("hindsight.lifecycle.start_failed", { error: describe(error) });
+    }
+  }
 
   pi.on("session_start", async (_event, ctx) => {
-    if (ctx.agent.kind !== "main") {
-      // 子代理可能先于主会话跑（`task` 直接拉起）：没有运行时的时候补一个，
-      // 但没有就绪的配置就不重试。状态条只属于主会话，计数器也不该被子代理重置。
-      if (getRuntime() !== undefined) return;
-      await ensureRuntime(pi, ctx);
+    if (ctx.agent.kind === "sub") {
+      await startChild(ctx, pi);
+      active = { sessionId: sessionId(ctx), sessionFile: ctx.sessionManager.getSessionFile(), runtime: runtimeFor(ctx) };
       return;
     }
-
-    detachStatus?.();
-    detachStatus = undefined;
-    resetRecallState();
-
-    const runtime = await ensureRuntime(pi, ctx);
-    if (runtime === undefined) return;
-    debounce = new DebounceTracker(runtime.config.recallDebounceTurns);
-    if (!ctx.hasUI) return;
-    try {
-      detachStatus = attachStatus(ctx, lifecycleHost);
-    } catch (error) {
-      // 挂件装不上不该拖垮会话：注入与工具照常工作。
-      pi.logger.warn("hindsight.lifecycle.widget_failed", { error: describe(error) });
-    }
+    retireActive();
+    await startMain(ctx);
   });
 
-  // omp 19.4.10 起扩展挂件按会话作用域管理，`/new`、`/resume` 等切换后需重新挂上状态条。
-  pi.on("session_switch", async (_event, ctx) => {
+  pi.on("session_switch", async (event, ctx) => {
+    retirePrevious(ctx, event.previousSessionFile);
     if (ctx.agent.kind !== "main") return;
-    detachStatus?.();
-    detachStatus = undefined;
-    resetRecallState();
-    if (!ctx.hasUI || getRuntime() === undefined) return;
-    try {
-      detachStatus = attachStatus(ctx, lifecycleHost);
-    } catch (error) {
-      pi.logger.warn("hindsight.lifecycle.widget_failed", { error: describe(error) });
-    }
+    // INV-16: switching initializes the runtime but never performs passive recall.
+    await startMain(ctx);
   });
 
-  pi.on("before_agent_start", async (event, ctx) => {
+  pi.on("session_shutdown", (_event, ctx) => {
+    if (retireActive() !== undefined) return;
+    const runtime = runtimeFor(ctx);
+    const id = ctx.sessionManager.getSessionId();
+    if (id !== undefined) retireSession(id, runtime, ctx.sessionManager.getSessionFile());
   });
 
-  // 核心召回时机：对齐 pi-hindsight 标准，使用 context 瞬时纯函数钩子。
-  // 在每次即将发送给模型前把记忆合并进出站消息序列。
-  // 绝不使用 pi.sendMessage 发起自治 turn，彻底杜绝自启循环与 idle 卡死。
-  pi.on("context", async (event, ctx) => {
-    const runtime = getRuntime();
-    if (runtime === undefined) return;
+  // The pre-compact fork copies the full conversation; recall must never block or cancel compaction.
+  pi.on("session_before_compact", async (event, ctx) => {
+    const runtime = runtimeFor(ctx);
+    if (runtime === undefined || recall === undefined) return;
     const config = runtime.config;
-    if (!triggerSwitches(config).context) return;
-    if (!recallAllowed(ctx, config)) return;
-
-    const messages = event.messages;
-    const lastUser = lastUserMessageContent(messages);
-    if (lastUser === undefined || isTrivialPrompt(lastUser)) return;
-
-    // 1. 先查缓存：同一条用户指令的多步工具循环中，直接复用已检索记忆
-    const cacheKey = `${runtime.config.banks.map((b) => b.id).join(",")}|${lastUser}`;
-    const cached = getCachedRecall(cacheKey);
-    if (cached !== undefined) {
-      return { messages: patchContextMessages(messages, cached, config.recallInjectPosition) };
-    }
-
-    try {
-      if (!passRecallGate(config)) return;
-      const samples = sampleBranch(ctx, config);
-      const built = buildAdaptiveRecallQuery(lastUser, config, {
-        lastTurn: config.recallContextStrategy === "adaptive" ? samples.lastTurn : undefined,
-        taskContext: samples.taskContext,
-      });
-      if (built.query.trim().length === 0) return;
-      if (!built.isError && debounce?.unchanged(built.query) === true) return;
-      lastRecallAt = Date.now();
-
-      const message = await withinBudget(
-        performAdaptiveRecall(runtime, built.query, createJudgePort(ctx), {
-          taskContext: built.taskContext,
-          trigger: "context",
-          injectedThisSession,
-          excludeIds: injectedIds,
-          env: { role: ctx.agent.name, isReadonly: ctx.agent.kind === "sub" },
-        }),
-        config.injectTimeoutMs,
-      );
-      if (message !== undefined) {
-        injectedThisSession += 1;
-        recordInjected(message);
-        setCachedRecall(cacheKey, message);
-        return { messages: patchContextMessages(messages, message, config.recallInjectPosition) };
+    if (!isMainHook(ctx) || config.recallMode === "off" || !config.passiveTriggers.includes("post-compaction")) return;
+    const anchorId = event.preparation?.firstKeptEntryId ?? ctx.sessionManager.getLeafId() ?? "compact";
+    const run = recall.request(ctx, runtime, {
+      trigger: "post-compaction",
+      query: event.customInstructions?.trim() ?? "",
+      banks: config.banks.filter((bank) => bank.recall.enabled),
+      anchorId,
+    }).then((dispatch) => {
+      if (runtimeFor(ctx) !== runtime) {
+        recall.retire(sessionId(ctx));
+        return;
       }
-    } catch (error) {
-      pi.logger.warn("hindsight.lifecycle.context_recall_failed", { error: describe(error) });
+      if (dispatch.kind === "inline" && dispatch.message !== undefined) deliverInline(pi, dispatch.message);
+    }).catch((error) => pi.logger.warn("hindsight.lifecycle.compaction_recall_failed", { error: describe(error) }));
+    // A native subagent dispatch only stages the fork and returns once the task is accepted, so
+    // awaiting it snapshots the pre-compaction transcript before the compactor rewrites it.
+    // Inline engines can wait on HTTP/judge calls; never let those stall compaction.
+    if (config.recallMode === "subagent") await run;
+    else void run;
+  });
+
+  pi.on("session_compact", async (_event: SessionCompactEvent, ctx) => {
+    const state = stateFor(ctx, true)!;
+    resetState(state);
+    if (runtimeFor(ctx) === undefined) return;
+    // Maintenance is independent of recall and remains main-only.
+    if (ctx.agent.kind === "main") {
+      try {
+        await drainRetryQueue(ctx);
+      } catch (error) {
+        pi.logger.warn("hindsight.lifecycle.drain_failed", { error: describe(error) });
+      }
     }
   });
 
-  pi.on("session_compact", async (_event, ctx) => {
-    // 压缩换了上下文长度：防抖窗口与节流时间戳都不再成立，哪个会话压缩都一样。
-    resetRecallState();
-    // 重放队列是写路径，子代理保持只读姿态（INV-6 的同一考虑）。
-    if (ctx.agent.kind !== "main") return;
-    try {
-      await drainRetryQueue();
-    } catch (error) {
-      pi.logger.warn("hindsight.lifecycle.drain_failed", { error: describe(error) });
+  pi.on("context", async (event, ctx) => {
+    const runtime = runtimeFor(ctx);
+    if (runtime === undefined || recall === undefined) return;
+    const config = runtime.config;
+    if (!isMainHook(ctx) || config.recallMode === "off" || !config.passiveTriggers.includes("context")) return;
+    const state = stateFor(ctx, true)!;
+    state.turns += 1;
+    const prompt = lastUserMessageContent(event.messages);
+    if (prompt === undefined || isTrivialPrompt(prompt)) return;
+    if (!passGate(state, config, false)) return;
+    const key = `${runtime.generation}|${config.banks.map((bank) => bank.id).join(",")}|${prompt}`;
+    const prior = cached(state, key);
+    if (prior !== undefined) return { messages: patchContextMessages(event.messages, prior, config.recallInjectPosition) };
+    const samples = sampleBranch(ctx, config);
+    const built = buildAdaptiveRecallQuery(prompt, config, {
+      lastTurn: config.recallContextStrategy === "adaptive" ? samples.lastTurn : undefined,
+      taskContext: samples.taskContext,
+    });
+    if (built.query.trim().length === 0 || state.debounce?.unchanged(built.query) === true) return;
+    const request = requestInline(pi, recall, ctx, runtime, state, built, "context");
+    // Subagent dispatch must not block the outbound turn; inline results transform it as custom messages.
+    if (config.recallMode === "subagent") {
+      void request.catch((error) => pi.logger.warn("hindsight.lifecycle.context_recall_failed", { error: describe(error) }));
+      return;
     }
+    const message = await request;
+    if (message === undefined) return;
+    state.injectedThisSession += 1;
+    recordInjected(state, message);
+    remember(state, key, message);
+    return { messages: patchContextMessages(event.messages, message, config.recallInjectPosition) };
   });
 
-  pi.on("session_shutdown", async (_event, ctx) => {
-    if (ctx.agent.kind !== "main") return;
-    detachStatus?.();
-    detachStatus = undefined;
-    resetRecallState();
-    debounce = undefined;
-    stopRuntime();
+  pi.on("turn_end", async (event, ctx) => {
+    const runtime = runtimeFor(ctx);
+    if (runtime === undefined || recall === undefined) return;
+    const config = runtime.config;
+    if (!isMainHook(ctx) || config.recallMode === "off" || !config.passiveTriggers.includes("turn-end")) return;
+    const state = stateFor(ctx, true)!;
+    state.turns += 1;
+    if (!passGate(state, config, true)) return;
+    const prompt = lastUserMessageContent(ctx.sessionManager.getBranch().flatMap((entry) => entry.type === "message" ? [entry.message] : []));
+    if (prompt === undefined || isTrivialPrompt(prompt)) return;
+    const samples = sampleBranch(ctx, config);
+    const built = buildAdaptiveRecallQuery(prompt, config, {
+      lastTurn: {
+        ...(config.recallContextStrategy === "adaptive" ? samples.lastTurn : {}),
+        assistant: textOfMessage(event.message, config.recallTurnSampleChars) || undefined,
+        toolResult: lastToolResult(event.toolResults, config.recallTurnSampleChars),
+      },
+      taskContext: samples.taskContext,
+    });
+    if (built.query.trim().length === 0 || state.debounce?.unchanged(built.query) === true) return;
+    const message = await requestInline(pi, recall, ctx, runtime, state, built, "turn-end");
+    if (message !== undefined) {
+      state.injectedThisSession += 1;
+      recordInjected(state, message);
+    }
   });
 }
 
-// ─────────────────────────────────────────────────────────────
-// 触发点与闸门
-// ─────────────────────────────────────────────────────────────
+function deliverInline(pi: ExtensionAPI, message: CustomMessagePayload): void {
+  pi.sendMessage(message, { deliverAs: "nextTurn", triggerTurn: false });
+}
 
-/**
- * `recallTriggers` 解析成两个开关。`interval` 是 `turn-end` 的节流别名：
- * 它让 turn-end 处理器运行，唯一的节流条件就是 `recallMinIntervalMs`；
- * 与 `turn-end` 并列时行为完全一致（turn-end 本来也受同一个最小间隔约束）。
- * 未知取值忽略：配置写错只关掉一个触发点，不该炸掉整个插件。
- */
-function triggerSwitches(config: HindsightConfig): { readonly context: boolean } {
-  const listed = new Set(config.recallTriggers);
-  return {
-    context: listed.has("context") || listed.has("prompt") || listed.has("turn-end") || listed.size === 0,
-  };
+async function requestInline(
+  pi: ExtensionAPI,
+  recall: RecallService,
+  ctx: ExtensionContext,
+  runtime: HindsightPluginRuntime,
+  state: SessionRecallState,
+  built: { query: string; taskContext: string | null },
+  trigger: "context" | "turn-end",
+): Promise<CustomMessagePayload | undefined> {
+  const controller = new AbortController();
+  const timeout = runtime.config.injectTimeoutMs;
+  const timer = timeout > 0 ? setTimeout(() => controller.abort(), timeout) : undefined;
+  try {
+    const dispatch = await recall.request(ctx, runtime, {
+      trigger,
+      query: built.query,
+      banks: runtime.config.banks.filter((bank) => bank.recall.enabled),
+      anchorId: ctx.sessionManager.getLeafId(),
+      signal: controller.signal,
+    });
+    if (dispatch.kind === "inline" && dispatch.message !== undefined) {
+      // The service receives bounded context in its request; legacy inline rendering keeps its own metadata.
+      if (trigger === "turn-end") deliverInline(pi, dispatch.message);
+      return dispatch.message;
+    }
+    return undefined;
+  } catch (error) {
+    pi.logger.warn(`hindsight.lifecycle.${trigger}_recall_failed`, { error: describe(error) });
+    return undefined;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function passGate(state: SessionRecallState, config: HindsightConfig, completedTurn: boolean): boolean {
+  if (config.passiveCadence === "every-n-turns" && config.recallEveryNTurns > 1) {
+    if (completedTurn ? state.turns % config.recallEveryNTurns !== 0 : state.turns === 0 || state.turns % config.recallEveryNTurns !== 0) return false;
+  }
+  if (config.recallMinIntervalMs > 0 && Date.now() - state.lastRecallAt < config.recallMinIntervalMs) return false;
+  state.lastRecallAt = Date.now();
+  return true;
 }
 
 function isTrivialPrompt(prompt: string): boolean {
@@ -247,154 +448,41 @@ function isTrivialPrompt(prompt: string): boolean {
 
 function lastUserMessageContent(messages: readonly AgentMessage[]): string | undefined {
   for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const msg = messages[index];
-    if (msg?.role === "user") {
-      const content = "content" in msg ? msg.content : undefined;
-      if (typeof content === "string") return content;
-      if (Array.isArray(content)) {
-        const text = content
-          .map((b) => (typeof b === "object" && b !== null && "text" in b ? String(b.text) : ""))
-          .join(" ");
-        if (text.trim().length > 0) return text;
-      }
+    const message = messages[index];
+    if (message?.role !== "user") continue;
+    const content = "content" in message ? message.content : undefined;
+    if (typeof content === "string" && content.trim().length > 0) return content;
+    if (Array.isArray(content)) {
+      const text = content.map((block) => typeof block === "object" && block !== null && "text" in block ? String(block.text) : "").join(" ");
+      if (text.trim().length > 0) return text;
     }
   }
   return undefined;
 }
 
-function patchContextMessages(
-  messages: readonly AgentMessage[],
-  injected: CustomMessagePayload,
-  position: string,
-): AgentMessage[] {
-  const payloadMessage = typeof injected === "string" ? { content: injected } : injected;
-  const content = payloadMessage.content ?? "";
-  const text = typeof content === "string" ? content : JSON.stringify(content);
-  const recallMessage = {
-    role: "user" as const,
-    content: text,
-    timestamp: Date.now(),
-  } as AgentMessage;
-  return position === "prepend" ? [recallMessage, ...messages] : [...messages, recallMessage];
-}
-
-/** 检查助理消息是否包含未决的工具调用块。 */
-function hasToolCalls(message: unknown): boolean {
-  if (typeof message !== "object" || message === null) return false;
-  const content = (message as { content?: unknown }).content;
-  if (!Array.isArray(content)) return false;
-  return content.some(
-    (block) => typeof block === "object" && block !== null && (block as { type?: unknown }).type === "toolCall",
-  );
-}
-
-/**
- * 自动召回的共用闸门，顺序固定：显式模式 → 每 N 轮频率 → 最小间隔。
- * `turns` 数的是召回机会而不是宿主轮次——两个触发点同时开时各算一次，
- * 所以 `every-n-turns` 的周期按机会折算，而不是按轮次。
- */
-function passRecallGate(config: HindsightConfig): boolean {
-  if (config.recallMode === "explicit-only") return false;
-  turns += 1;
-  if (
-    config.recallMode === "every-n-turns" &&
-    config.recallEveryNTurns > 1 &&
-    turns % config.recallEveryNTurns !== 0
-  ) {
-    return false;
+function patchContextMessages(messages: readonly AgentMessage[], injected: CustomMessagePayload, position: string): AgentMessage[] {
+  if (typeof injected === "string") {
+    const message = { role: "custom", customType: "hindsight.recall", content: injected, timestamp: Date.now(), attribution: "agent", display: true } as unknown as AgentMessage;
+    return position === "prepend" ? [message, ...messages] : [...messages, message];
   }
-  if (config.recallMinIntervalMs > 0 && Date.now() - lastRecallAt < config.recallMinIntervalMs) return false;
-  return true;
+  const message = { ...injected, role: "custom", timestamp: Date.now() } as unknown as AgentMessage;
+  return position === "prepend" ? [message, ...messages] : [...messages, message];
 }
-
-/** 自动召回对主会话总是开；子会话看 `recallInSubagents`——recall 只读，写操作仍由 ops.ts 的 INV-6 拦。 */
-function recallAllowed(ctx: ExtensionContext, config: HindsightConfig): boolean {
-  return ctx.agent.kind === "main" || config.recallInSubagents;
-}
-
-/**
- * 注入预算：recall 是若干次网络往返加一次判定，再慢也不能拖住宿主的下一个 step。
- * 只 race 不 abort——recall 内部有自己的 `recallTimeoutMs`，这里兜的是总时长；
- * 预算先到时，晚到的失败也不能冒成未处理的拒绝。
- * budgetMs <= 0 时表示不设超时，直接等待目标 Promise 完成。
- */
-async function withinBudget<T>(work: Promise<T>, budgetMs: number): Promise<T | undefined> {
-  if (!Number.isFinite(budgetMs) || budgetMs <= 0) return work;
-  void work.catch(() => undefined);
-  const { promise: guard, resolve } = Promise.withResolvers<undefined>();
-  const timer = setTimeout(() => resolve(undefined), budgetMs);
-  try {
-    return await Promise.race([work, guard]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function resetRecallState(): void {
-  turns = 0;
-  lastRecallAt = 0;
-  injectedThisSession = 0;
-  injectedIds.clear();
-  turnCache = undefined;
-  // 只清指纹：窗口大小属于配置，只有 session_start 装配运行时才重建。
-  debounce?.reset();
-}
-
-/** 记住这次注入过哪些记忆：下一次召回据此把它们剔掉，不必让判定模型再猜一遍。 */
-function recordInjected(message: CustomMessagePayload): void {
-  if (typeof message === "string") return;
-  const details = message.details as { facts?: readonly { id?: unknown }[] } | undefined;
-  for (const fact of details?.facts ?? []) {
-    if (typeof fact.id === "string" && fact.id.length > 0) injectedIds.add(fact.id);
-  }
-}
-
-async function ensureRuntime(
-  pi: ExtensionAPI,
-  ctx: ExtensionContext,
-): Promise<HindsightPluginRuntime | undefined> {
-  try {
-    return await startRuntime(ctx);
-  } catch (error) {
-    pi.logger.warn("hindsight.lifecycle.start_failed", { error: describe(error) });
-    return undefined;
-  }
-}
-
-function describe(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-// ─────────────────────────────────────────────────────────────
-// 任务上下文取样
-// ─────────────────────────────────────────────────────────────
 
 export interface BranchSamples {
-  /** 按时间正序的上下文样本：角色已过滤、正文已截断。 */
   readonly taskContext: readonly RecallTurnSample[];
-  /** 最近一条助手正文与最近一条工具产出；`adaptive` 策略单独需要它。 */
   readonly lastTurn: LastTurn;
 }
 
-/**
- * 从当前会话分支上取任务上下文，好让重排看到"我们现在在干什么"。
- *
- * 一轮以一条用户消息开头：取最后 `recallContextTurns` 轮，每轮每种角色只留最新的一条。
- * 每轮只留一条是为了让样本量随配置有界——一轮里跑二十个工具，二十条工具产出全塞进查询
- * 只会把当前焦点稀释成噪音。没有用户消息的分支（压缩边界之后）整条算一轮。
- * 角色名 `tool` 与 `toolResult` 同义（前者是配置写法，后者是宿主消息角色），未知角色忽略。
- */
+/** Bounded role-filtered samples of the caller's current branch. */
 export function sampleBranch(ctx: ExtensionContext, config: HindsightConfig): BranchSamples {
   const roles = contextRoles(config.recallContextRoles);
   const limit = Math.max(0, Math.trunc(config.recallTurnSampleChars));
   const messages: BranchMessage[] = [];
   for (const entry of ctx.sessionManager.getBranch()) {
     if (entry.type !== "message") continue;
-    const message = entry.message;
-    // `AgentMessage` 的联合里还有整类没有 `content` 的消息（如 `BashExecutionMessage`）。
-    messages.push({ role: message.role, content: "content" in message ? message.content : undefined });
+    messages.push({ role: entry.message.role, content: "content" in entry.message ? entry.message.content : undefined });
   }
-
   const taskContext: RecallTurnSample[] = [];
   if (config.recallContextTurns > 0 && limit > 0) {
     for (const turn of lastTurns(messages, Math.trunc(config.recallContextTurns))) {
@@ -407,8 +495,7 @@ export function sampleBranch(ctx: ExtensionContext, config: HindsightConfig): Br
         const message = messages[index];
         if (message === undefined) continue;
         const text = textOfMessage(message, limit);
-        if (text.length === 0) continue;
-        taskContext.push({ role: message.role, text });
+        if (text.length > 0) taskContext.push({ role: message.role, text });
       }
     }
   }
@@ -420,7 +507,6 @@ interface BranchMessage {
   readonly content?: unknown;
 }
 
-/** 配置里的角色名映射到宿主消息角色。 */
 function contextRoles(configured: readonly string[]): ReadonlySet<string> {
   const roles = new Set<string>();
   for (const role of configured) {
@@ -430,7 +516,6 @@ function contextRoles(configured: readonly string[]): ReadonlySet<string> {
   return roles;
 }
 
-/** 最后 `count` 轮各自的消息下标，按时间正序。 */
 function lastTurns(messages: readonly BranchMessage[], count: number): number[][] {
   const starts: number[] = [];
   for (let index = messages.length - 1; index >= 0 && starts.length < count; index -= 1) {
@@ -459,19 +544,13 @@ function lastTurnOf(messages: readonly BranchMessage[], limit: number): LastTurn
   return { ...(assistant === undefined ? {} : { assistant }), ...(toolResult === undefined ? {} : { toolResult }) };
 }
 
-/**
- * 只取文本块：图片与思考占位对检索没有意义；正文裁到尾段，报错指纹通常在末尾。
- * 入参按 unknown 收：`AgentMessage` 的联合里还有整类没有 `content` 的消息。
- */
 function textOfMessage(message: unknown, limit: number): string {
-  if (limit <= 0 || typeof message !== "object" || message === null) return "";
-  if (!("content" in message)) return "";
+  if (limit <= 0 || typeof message !== "object" || message === null || !("content" in message)) return "";
   const content = message.content;
   const text = typeof content === "string" ? content : textParts(content);
   return text.length > limit ? text.slice(-limit) : text;
 }
 
-/** 一轮可能有多个工具产出：取最后一条非空的，报错指纹就在那里。 */
 function lastToolResult(toolResults: readonly unknown[], limit: number): string | undefined {
   for (let index = toolResults.length - 1; index >= 0; index -= 1) {
     const text = textOfMessage(toolResults[index], limit);
@@ -489,4 +568,8 @@ function textParts(content: unknown): string {
     if (record.type === "text" && typeof record.text === "string") parts.push(record.text);
   }
   return parts.join("\n");
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }

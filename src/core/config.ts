@@ -6,7 +6,10 @@
  * 这里不另写一份键表或默认值表，SSOT 改了这里跟着变。
  */
 
-import { CONFIG_KEYS, type ConfigKeySpec } from "../../ssot/spec.ts";
+import { JSONC } from "bun";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
+import { CONFIG_KEYS, type ConfigKeySpec, type PassiveTrigger } from "../../ssot/spec.ts";
 import { isObservationScopes, isRecord, isStringArray } from "./guards.ts";
 import type {
   BankConfig,
@@ -18,6 +21,40 @@ import type {
 
 const BANK_PREFIX = "banks[].";
 const ROLE_PLACEHOLDER = "${ROLE}";
+const LEGACY_CADENCES = ["every-turn", "every-n-turns", "explicit-only"] as const;
+
+export const CONFIG_FILE_CANDIDATES = ["omp-hindsight.json", "omp-hindsight.jsonc", "hindsight-omp.json", "hindsight-omp.jsonc"] as const;
+
+export type FirstPresentConfig =
+  | { readonly status: "missing" }
+  | { readonly status: "invalid"; readonly path: string; readonly message: string }
+  | { readonly status: "ok"; readonly path: string; readonly data: Record<string, unknown> };
+
+/** Read exactly the first present candidate; a malformed winner is an error, never a fallback. */
+export async function readFirstConfigCandidate(paths: readonly string[]): Promise<FirstPresentConfig> {
+  for (const path of paths) {
+    let text: string;
+    try { text = await readFile(path, "utf8"); }
+    catch (error) {
+      if (isRecord(error) && error.code === "ENOENT") continue;
+      throw error;
+    }
+    try {
+      const data = JSONC.parse(text) as unknown;
+      if (!isRecord(data)) return { status: "invalid", path, message: "配置根必须是对象" };
+      return { status: "ok", path, data };
+    } catch (error) {
+      return { status: "invalid", path, message: error instanceof Error ? error.message : String(error) };
+    }
+  }
+  return { status: "missing" };
+}
+
+export interface NormalizedLayer {
+  readonly raw: Record<string, unknown>;
+  readonly problems: readonly ConfigProblem[];
+  readonly warnings: readonly ConfigProblem[];
+}
 
 // ─────────────────────────────────────────────────────────────
 // 从 CONFIG_KEYS 建出三棵键树
@@ -145,6 +182,29 @@ interface LeafOutcome {
   readonly value?: unknown;
 }
 
+function validateLeaf(spec: ConfigKeySpec, raw: unknown): string | null {
+  if (!matchesType(spec.type, raw)) return `类型必须是 ${spec.type}`;
+  if (typeof raw === "string") {
+    if (spec.nonempty === true && raw.trim().length === 0) return "不能为空";
+    if (spec.pattern !== undefined && !new RegExp(spec.pattern).test(raw)) return `必须匹配 ${spec.pattern}`;
+    const allowed = spec.values ?? enumValues(spec.constraint);
+    if (allowed !== null && allowed !== undefined && !allowed.includes(raw)) return `取值必须是 ${allowed.join(" | ")}`;
+    if (spec.excluded?.includes(raw) === true) return `不得取值 ${raw}`;
+  }
+  if (typeof raw === "number") {
+    if (spec.integer === true && !Number.isInteger(raw)) return "必须是整数";
+    if (spec.min !== undefined && raw < spec.min) return `不得小于 ${spec.min}`;
+    if (spec.max !== undefined && raw > spec.max) return `不得大于 ${spec.max}`;
+  }
+  const itemValues = spec.itemValues ?? (spec.type === "string[]" ? spec.values : undefined);
+  if (Array.isArray(raw) && itemValues !== undefined) {
+    const allowed = new Set(itemValues);
+    const invalid = raw.find((item) => typeof item !== "string" || !allowed.has(item));
+    if (invalid !== undefined) return `数组成员必须是 ${itemValues.join(" | ")}`;
+  }
+  return null;
+}
+
 function resolveLeaf(
   spec: ConfigKeySpec,
   raw: unknown,
@@ -156,13 +216,9 @@ function resolveLeaf(
     if (spec.required === true) problems.push({ key, message: "缺少必填配置" });
     return { present: false };
   }
-  if (!matchesType(spec.type, raw)) {
-    problems.push({ key, message: `类型必须是 ${spec.type}` });
-    return { present: false };
-  }
-  const allowed = enumValues(spec.constraint);
-  if (allowed !== null && typeof raw === "string" && !allowed.includes(raw)) {
-    problems.push({ key, message: `取值必须是 ${allowed.join(" | ")}` });
+  const invalid = validateLeaf(spec, raw);
+  if (invalid !== null) {
+    problems.push({ key, message: invalid });
     return { present: false };
   }
   return { present: true, value: raw };
@@ -216,7 +272,19 @@ function resolveBanks(
       problems.push({ key: label, message: "必须是对象" });
       return;
     }
+    const problemStart = problems.length;
     const resolved = resolveObject(entry, BANK_NODES, label, problems);
+
+    // Tombstones need only a valid shape and identity; they have no active bank payload.
+    if (entry.enabled === false) {
+      for (let index = problems.length - 1; index >= problemStart; index -= 1) {
+        if (problems[index]?.message === "缺少必填配置") problems.splice(index, 1);
+      }
+      if (typeof entry.id !== "string" || entry.id.trim().length === 0) {
+        problems.push({ key: `${label}.id`, message: "禁用 bank 时必须提供非空 id" });
+      }
+      return;
+    }
 
     // enabled:false 的条目在合并层用来「禁掉继承自全局的库」，这里直接不加载它：
     // 不建、不查、不写，资源树与 judge 选项都看不到。
@@ -280,6 +348,67 @@ function resolveBanks(
 // 入口
 // ─────────────────────────────────────────────────────────────
 
+/** Normalize one raw layer without defaults or required-presence validation. */
+export function normalizeConfigLayer(raw: Record<string, unknown>): NormalizedLayer {
+  const normalized: Record<string, unknown> = { ...raw };
+  const problems: ConfigProblem[] = [];
+  const warnings: ConfigProblem[] = [];
+  const explicitTriggers = Object.hasOwn(raw, "passiveTriggers") || Object.hasOwn(raw, "recallTriggers");
+  if (typeof raw.recallMode === "string") {
+    const legacy = LEGACY_CADENCES.find((value) => value === raw.recallMode);
+    if (legacy !== undefined) {
+      delete normalized.recallMode;
+      warnings.push({ key: "recallMode", message: `旧值 ${legacy} 已迁移；规范 recallMode 不保存 cadence` });
+      if (!Object.hasOwn(raw, "passiveCadence")) normalized.passiveCadence = legacy === "every-n-turns" ? "every-n-turns" : "every-turn";
+      if (!explicitTriggers) normalized.passiveTriggers = legacy === "explicit-only" ? [] : ["context"];
+    }
+  }
+  if (!Object.hasOwn(raw, "passiveTriggers") && Object.hasOwn(raw, "recallTriggers")) {
+    if (!Array.isArray(raw.recallTriggers)) problems.push({ key: "recallTriggers", message: "必须是字符串数组" });
+    else {
+      const mapped = new Set<PassiveTrigger>();
+      for (const value of raw.recallTriggers) {
+        if (value === "context" || value === "prompt") mapped.add("context");
+        else if (value === "turn-end" || value === "interval") mapped.add("turn-end");
+        else warnings.push({ key: "recallTriggers", message: `未识别的旧触发点 ${String(value)} 已忽略` });
+      }
+      normalized.passiveTriggers = [...mapped];
+      warnings.push({ key: "recallTriggers", message: "旧触发点已迁移为 passiveTriggers" });
+    }
+  }
+  for (const [key, spec] of Object.entries(CONFIG_KEYS)) {
+    if (spec.deprecated === true && Object.hasOwn(raw, key)) {
+      warnings.push({ key, message: spec.migration ?? `配置键 ${key} 已废弃` });
+    }
+  }
+  validateLayerObject(normalized, GLOBAL_NODES, "", problems);
+  return { raw: normalized, problems, warnings };
+}
+
+function validateLayerObject(input: Record<string, unknown>, nodes: ReadonlyMap<string, ConfigNode>, label: string, problems: ConfigProblem[]): void {
+  const path = (name: string): string => label.length === 0 ? name : `${label}.${name}`;
+  for (const name of Object.keys(input)) if (!nodes.has(name)) problems.push({ key: path(name), message: "未登记的配置键：CONFIG_KEYS 里没有这一项，是拼写错误或已废弃的字段" });
+  for (const [name, node] of nodes) {
+    if (!Object.hasOwn(input, name)) continue;
+    const raw = input[name];
+    const key = path(name);
+    if (node.children.size > 0) {
+      if (!isRecord(raw)) { problems.push({ key, message: "必须是对象" }); delete input[name]; }
+      else validateLayerObject(raw, node.children, key, problems);
+      continue;
+    }
+    if (node.spec === undefined || raw === undefined || raw === null) continue;
+    const invalid = validateLeaf(node.spec, raw);
+    if (invalid !== null) { problems.push({ key, message: invalid }); delete input[name]; }
+  }
+  if (Array.isArray(input.banks)) {
+    input.banks.forEach((bank, index) => {
+      if (!isRecord(bank)) { problems.push({ key: `banks[${index}]`, message: "必须是对象" }); return; }
+      validateLayerObject(bank, BANK_NODES, `banks[${index}]`, problems);
+    });
+  }
+}
+
 export interface ParseConfigOptions {
   /** 当前会话的角色名，用于解析 `banks[].bankId` 的 `${ROLE}`。 */
   readonly role?: string | null;
@@ -294,10 +423,19 @@ export function parseConfig(raw: unknown, options: ParseConfigOptions = {}): Con
     return { ok: false, problems: [{ key: "", message: "配置根必须是对象" }] };
   }
 
-  const problems: ConfigProblem[] = [];
+  const normalized = normalizeConfigLayer(raw);
+  const problems = [...normalized.problems];
+  const seenProblems = new Set<string>();
   // pathMapping 已废弃（INV-14）：同步由 Agent 管理，插件不做异步异构双向同步。
   // 它仍按未登记键的正常路径报错，由 resolveObject 统一拒绝。
-  const global = resolveObject(raw, GLOBAL_NODES, "", problems);
+  const global = resolveObject(normalized.raw, GLOBAL_NODES, "", problems);
+  const uniqueProblems = problems.filter((problem) => {
+    const identity = `${problem.key}\u0000${problem.message}`;
+    if (seenProblems.has(identity)) return false;
+    seenProblems.add(identity);
+    return true;
+  });
+  problems.splice(0, problems.length, ...uniqueProblems);
 
   const defaultRoleRaw = global.defaultRole;
   const defaultRole = typeof defaultRoleRaw === "string" ? defaultRoleRaw : null;
@@ -307,6 +445,16 @@ export function parseConfig(raw: unknown, options: ParseConfigOptions = {}): Con
   if (problems.length > 0) return { ok: false, problems };
 
   const config: HindsightConfig = {
+    routingMode: valueOf(global, "routingMode"),
+    recallMode: valueOf(global, "recallMode"),
+    passiveTriggers: valueOf(global, "passiveTriggers"),
+    passiveCadence: valueOf(global, "passiveCadence"),
+    retainNudge: valueOf(global, "retainNudge"),
+    recallModelRole: valueOf(global, "recallModelRole"),
+    recallEffort: global.recallEffort === undefined ? undefined : valueOf(global, "recallEffort"),
+    recallSearchHints: valueOf(global, "recallSearchHints"),
+    recallFallback: valueOf(global, "recallFallback"),
+    warnings: normalized.warnings,
     baseUrl: valueOf(global, "baseUrl"),
     apiKeyEnvVar: valueOf(global, "apiKeyEnvVar"),
     timeoutMs: valueOf(global, "timeoutMs"),
@@ -318,7 +466,7 @@ export function parseConfig(raw: unknown, options: ParseConfigOptions = {}): Con
     toolFilter: valueOf(global, "toolFilter") ?? null,
     strip: valueOf(global, "strip") ?? null,
     recallBudget: valueOf(global, "recallBudget"),
-    recallTriggers: valueOf(global, "recallTriggers"),
+    recallTriggers: valueOf<string[]>(global, "passiveTriggers"),
     recallInSubagents: valueOf(global, "recallInSubagents"),
     recallContextTurns: valueOf(global, "recallContextTurns"),
     recallContextRoles: valueOf(global, "recallContextRoles"),
@@ -333,7 +481,6 @@ export function parseConfig(raw: unknown, options: ParseConfigOptions = {}): Con
     recallAntiPatternLimit: valueOf(global, "recallAntiPatternLimit"),
     recallPreviewChars: valueOf(global, "recallPreviewChars"),
     recallTimeoutMs: valueOf(global, "recallTimeoutMs"),
-    recallMode: valueOf(global, "recallMode"),
     recallEveryNTurns: valueOf(global, "recallEveryNTurns"),
     recallMinIntervalMs: valueOf(global, "recallMinIntervalMs"),
     injectTimeoutMs: valueOf(global, "injectTimeoutMs"),
@@ -354,6 +501,36 @@ export function parseConfig(raw: unknown, options: ParseConfigOptions = {}): Con
     logLevel: valueOf(global, "logLevel"),
   };
   return { ok: true, config };
+}
+
+/** Merge normalized layers. Banks merge by id; ordinary arrays replace. */
+export function mergeConfigLayers(base: Record<string, unknown>, override: Record<string, unknown>): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(override)) {
+    const previous = merged[key];
+    if (key === "banks" && Array.isArray(previous) && Array.isArray(value)) {
+      const banks = [...previous];
+      const byId = new Map<string, number>();
+      banks.forEach((bank, index) => { if (isRecord(bank) && typeof bank.id === "string") byId.set(bank.id, index); });
+      for (const bank of value) {
+        const id = isRecord(bank) && typeof bank.id === "string" ? bank.id : undefined;
+        const index = id === undefined ? undefined : byId.get(id);
+        if (index === undefined) { if (id !== undefined) byId.set(id, banks.length); banks.push(bank); }
+        else banks[index] = isRecord(banks[index]) && isRecord(bank) ? mergeConfigLayers(banks[index] as Record<string, unknown>, bank) : bank;
+      }
+      merged[key] = banks;
+    } else merged[key] = isRecord(previous) && isRecord(value) ? mergeConfigLayers(previous, value) : value;
+  }
+  return merged;
+}
+
+/** Atomically write only a project patch seeded from the active project's raw object. */
+export async function saveProjectPatch(path: string, activeProjectRaw: Readonly<Record<string, unknown>>, patch: Readonly<Record<string, unknown>>): Promise<void> {
+  const next = mergeConfigLayers({ ...activeProjectRaw }, patch);
+  await mkdir(dirname(path), { recursive: true });
+  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+  try { await rename(temporary, path); } finally { await rm(temporary, { force: true }); }
 }
 
 // ─────────────────────────────────────────────────────────────

@@ -3,7 +3,7 @@
   "version": "0.1.4",
   "type": "module",
   "main": "./src/index.ts",
-  "description": "Hindsight memory plugin for oh-my-pi (omp): virtual hindsight:// resource tree and single-tool judge routing.",
+  "description": "Hindsight memory plugin for oh-my-pi (omp): virtual hindsight:// resource tree, direct-first typed tool, and native task-based memory recall.",
   "license": "MIT",
   "publishConfig": {
     "access": "public"
@@ -32,6 +32,8 @@
   },
   "files": [
     "src",
+    "ssot/spec.ts",
+    "hindsight.schema.json",
     "packs",
     "README.md",
     "README.zh-CN.md",
@@ -59,10 +61,18 @@
     "test:rank": "bun test tests/rank.test.ts",
     "test:pack": "bun test tests/prompt-pack.test.ts",
     "test:adapter": "bun test tests/adapter-layer.test.ts",
+    "test:config": "bun test tests/config-modes.test.ts",
+    "test:direct": "bun test tests/direct-routing.test.ts",
+    "test:tool": "bun test tests/tool-modes.test.ts",
+    "test:recall-host": "bun test tests/recall-host.test.ts",
+    "test:recall-service": "bun test tests/recall-service.test.ts",
+    "test:recall-triggers": "bun test tests/recall-triggers.test.ts",
+    "test:url": "bun test tests/url-search.test.ts",
+    "test:decision": "bun test tests/decision-paths.test.ts",
+    "test:offline": "bun test tests/config-modes.test.ts tests/direct-routing.test.ts tests/tool-modes.test.ts tests/recall-host.test.ts tests/recall-service.test.ts tests/recall-triggers.test.ts tests/url-search.test.ts tests/decision-paths.test.ts tests/core-foundation.test.ts tests/rank.test.ts tests/adapter-layer.test.ts tests/prompt-pack.test.ts",
     "test:container": "bun test tests/container-integration.test.ts",
-    "test:judge": "bun test tests/decision-unit.test.ts tests/decision-paths.test.ts",
+    "test:judge": "bun test tests/decision-unit.test.ts",
     "test:judge:unit": "bun test tests/decision-unit.test.ts",
-    "test:judge:e2e": "bun test tests/decision-paths.test.ts",
     "test:judge:family": "bun test tests/decision-unit.test.ts -t \"action_family\"",
     "test:judge:depth": "bun test tests/decision-unit.test.ts -t \"retrieval_depth\"",
     "test:judge:kb": "bun test tests/decision-unit.test.ts -t \"knowledge_base_action\"",
@@ -72,7 +82,7 @@
     "ssot:check": "bun ssot/check.ts",
     "ssot:gen": "bun ssot/gen.ts",
     "ssot:verify": "bun ssot/check.ts && bun ssot/gen.ts --check",
-    "verify": "tsc -p tsconfig.json && bun ssot/check.ts && bun ssot/gen.ts --check && bun run test:core && bun run test:rank && bun run test:adapter && bun run test:pack"
+    "verify": "tsc -p tsconfig.json && bun run ssot:verify && bun run test:offline"
   },
   "devDependencies": {
     "@oh-my-pi/pi-agent-core": "^19.4.10",
