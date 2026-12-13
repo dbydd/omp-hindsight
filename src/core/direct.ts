@@ -22,6 +22,7 @@ import {
   type RoutingMode,
   type ToolActionId,
 } from "../../ssot/spec.ts";
+import { t, type MessageKey } from "./i18n.ts";
 import { matchPath, type MatchedPath } from "./paths.ts";
 import type {
   BankConfig,
@@ -43,7 +44,7 @@ export type EngineActionId = HttpActionId | RecallActionId | NoopActionId;
 /** SSOT 对每个 ToolActionId 都有登记；缺一次就是表与类型漂移，照缺陷抛出。 */
 function actionSpec(action: ToolActionId) {
   const spec = TOOL_ACTIONS[action];
-  if (spec === undefined) throw new Error(`TOOL_ACTIONS 未登记动作 ${action}`);
+  if (spec === undefined) throw new Error(t("direct.unregistered_action", { action }));
   return spec;
 }
 
@@ -166,11 +167,9 @@ export type HintScenario = HintSpec["scenario"];
 /** 引导模板的唯一查找点；`suggestedAction` 可替换成这次可直接照抄的调用。 */
 export function hintFor(scenario: HintScenario, diagnosis: string, suggestedAction?: string): HeuristicHint {
   const template = HINT_TEMPLATES.find((candidate) => candidate.scenario === scenario);
-  if (template === undefined) throw new Error(`HINT_TEMPLATES 没有 ${scenario}`);
+  if (template === undefined) throw new Error(t("direct.unknown_hint", { scenario }));
   return { scenario, diagnosis, suggestedAction: suggestedAction ?? template.suggestedAction };
 }
-
-const ACTION_CATALOG = Object.keys(TOOL_ACTIONS).join("、");
 
 // ─────────────────────────────────────────────────────────────
 // 纯规划入口
@@ -243,8 +242,10 @@ function planExplicit(input: ExplicitActionInput, target: string | undefined, po
       policy,
       hintFor(
         "unresolved_intent",
-        `未知的 action「${String(action)}」：动作 ID 必须来自 TOOL_ACTIONS，未知 ID 绝不会回落到 intent。`,
-        `{"action":"<动作 ID>"}，可用：${ACTION_CATALOG}`,
+        t("direct.unknown_action_diagnosis", { action: String(action) }),
+        t("direct.unknown_action_example", {
+          catalog: Object.keys(TOOL_ACTIONS).join(t("direct.list_separator")),
+        }),
       ),
       "exec",
     );
@@ -393,7 +394,10 @@ function checkApplicableFields(action: ToolActionId, fields: FieldView, target: 
   if (rejected.length === 0) return null;
   return hintFor(
     "unresolved_intent",
-    `动作 ${action} 不接受字段 ${rejected.join("、")}；一次调用只表达一个动作。`,
+    t("direct.rejected_fields", {
+      action,
+      fields: rejected.join(t("direct.list_separator")),
+    }),
     `{"action":"${action}"${[...allowed].filter((name) => name !== "action").length === 0 ? "" : ",…"}}`,
   );
 }
@@ -407,8 +411,8 @@ function validateFields(action: ToolActionId, fields: FieldView, target: Resolve
       return fields.query === null
         ? hintFor(
             "unresolved_intent",
-            `missing_query: ${action} 需要一个非空查询词；空查询不会退化成全域宽召回。`,
-            `{"action":"${action}","query":"<关键词或问题>"}`,
+            t("direct.missing_query", { action }),
+            t("direct.suggest.query", { action }),
           )
         : null;
 
@@ -416,19 +420,23 @@ function validateFields(action: ToolActionId, fields: FieldView, target: Resolve
       if (fields.content === null && fields.file === null) {
         return hintFor(
           "unresolved_intent",
-          "retain 需要恰好一个正文来源：content 或 file；direct 路径不会从 intent 里猜正文。",
-          '{"action":"retain","target":"<bank>","content":"<正文>"}',
+          t("direct.retain_source_required"),
+          t("direct.suggest.retain_content"),
         );
       }
       if (fields.content !== null && fields.file !== null) {
         return hintFor(
           "unresolved_intent",
-          "retain 的 content 与 file 是互斥来源：一次调用只能给一个，插件不会替你挑。",
-          '{"action":"retain","target":"<bank>","file":"<本地路径>"}',
+          t("direct.retain_sources_exclusive"),
+          t("direct.suggest.retain_file"),
         );
       }
       if (fields.content !== null && fields.content.trim().length === 0) {
-        return hintFor("unresolved_intent", "retain 的 content 为空：空写入只会生成 0 单元的脏文档。", '{"action":"retain","content":"<正文>"}');
+        return hintFor(
+          "unresolved_intent",
+          t("direct.retain_empty"),
+          t("direct.suggest.retain_content_short"),
+        );
       }
       return null;
     }
@@ -437,8 +445,8 @@ function validateFields(action: ToolActionId, fields: FieldView, target: Resolve
       return fields.id === null && targetLeaf === null
         ? hintFor(
             "ambiguous_target",
-            "删除文档需要 id，或 target 指向 documents/<文档 id>。",
-            '{"action":"document.delete","target":"<bank>","id":"<文档 id>"}',
+            t("direct.document_delete_needs_id"),
+            t("direct.suggest.document_delete"),
           )
         : null;
 
@@ -452,8 +460,8 @@ function validateFields(action: ToolActionId, fields: FieldView, target: Resolve
       return fields.id === null && fields.lookupName === null && targetLeaf === null
         ? hintFor(
             "ambiguous_target",
-            `${action} 需要 id、lookupName，或 target 指向唯一知识页。`,
-            `{"action":"${action}","target":"<bank>","lookupName":"<页名>"}`,
+            t("direct.page_needs_ref", { action }),
+            t("direct.suggest.page_lookup", { action }),
           )
         : null;
 
@@ -462,15 +470,15 @@ function validateFields(action: ToolActionId, fields: FieldView, target: Resolve
       if (fields.name === null) {
         return hintFor(
           "unresolved_intent",
-          `${action} 需要 name（简短标题）。`,
-          `{"action":"${action}","target":"<bank>","name":"<名称>","sourceQuery":"<取材问题>"}`,
+          t("direct.create_needs_name", { action }),
+          t("direct.suggest.create", { action }),
         );
       }
       if (fields.sourceQuery === null) {
         return hintFor(
           "unresolved_intent",
-          `${action} 需要 sourceQuery（这个页面/模型要回答的问题）。`,
-          `{"action":"${action}","target":"<bank>","name":"${fields.name}","sourceQuery":"<取材问题>"}`,
+          t("direct.create_needs_source_query", { action }),
+          t("direct.suggest.create_named", { action, name: fields.name }),
         );
       }
       return null;
@@ -479,8 +487,8 @@ function validateFields(action: ToolActionId, fields: FieldView, target: Resolve
       return fields.name === null
         ? hintFor(
             "unresolved_intent",
-            "knowledge_base.folder_create 需要 name。",
-            '{"action":"knowledge_base.folder_create","target":"<bank>","name":"<文件夹名>"}',
+            t("direct.folder_create_needs_name"),
+            t("direct.suggest.folder_create"),
           )
         : null;
 
@@ -488,8 +496,8 @@ function validateFields(action: ToolActionId, fields: FieldView, target: Resolve
       if (fields.id === null && fields.lookupName === null && targetLeaf === null) {
         return hintFor(
           "ambiguous_target",
-          "更新知识页需要 id、lookupName，或 target 指向唯一页面。",
-          '{"action":"knowledge_base.page_update","target":"<bank>","lookupName":"<页名>","name":"<新标题>"}',
+          t("direct.page_update_needs_ref"),
+          t("direct.suggest.page_update"),
         );
       }
       const hasPatch =
@@ -502,8 +510,8 @@ function validateFields(action: ToolActionId, fields: FieldView, target: Resolve
         ? null
         : hintFor(
             "unresolved_intent",
-            "更新知识页至少要给一个补丁：name、sourceQuery、parentId（null 移到根）、tags（[] 清空）或 refresh:true。",
-            '{"action":"knowledge_base.page_update","target":"<bank>","lookupName":"<页名>","refresh":true}',
+            t("direct.page_update_needs_patch"),
+            t("direct.suggest.page_update_refresh"),
           );
     }
 
@@ -513,8 +521,8 @@ function validateFields(action: ToolActionId, fields: FieldView, target: Resolve
       return fields.id === null && fields.lookupName === null && targetLeaf === null
         ? hintFor(
             "ambiguous_target",
-            `${action} 需要 id、lookupName，或 target 指向唯一心智模型。`,
-            `{"action":"${action}","target":"<bank>","lookupName":"<模型名>"}`,
+            t("direct.model_needs_ref", { action }),
+            t("direct.suggest.model_lookup", { action }),
           )
         : null;
 
@@ -523,14 +531,14 @@ function validateFields(action: ToolActionId, fields: FieldView, target: Resolve
       return fields.id === null && targetLeaf === null
         ? hintFor(
             "ambiguous_target",
-            `${action} 需要 id，或 target 指向 operations/<任务 id>。`,
-            `{"action":"${action}","target":"<bank>","id":"<任务 id>"}`,
+            t("direct.operation_needs_id", { action }),
+            t("direct.suggest.operation", { action }),
           )
         : null;
 
     case "read":
       return target.kind === "none"
-        ? hintFor("ambiguous_target", "read 需要一个已登记的资源门牌 target。", '{"action":"read","target":"hindsight://<bank>/…"}')
+        ? hintFor("ambiguous_target", t("direct.read_needs_target"), t("direct.suggest.read"))
         : null;
 
     case "meta.status":
@@ -552,8 +560,8 @@ function conflictHint(action: ToolActionId, fields: FieldView, target: ResolvedT
   if (fields.id !== null && fields.id !== leaf) {
     return hintFor(
       "ambiguous_target",
-      `target 里的 id「${leaf}」与参数 id「${fields.id}」不一致：两种门牌写法必须指向同一份资源。`,
-      `{"action":"${action}","target":"${target.view.matched.path}"}`,
+      t("direct.conflict_id", { leaf, id: fields.id }),
+      t("direct.suggest.target_with_example", { action, target: target.view.matched.path }),
     );
   }
 
@@ -563,17 +571,20 @@ function conflictHint(action: ToolActionId, fields: FieldView, target: ResolvedT
       const followup = action === "knowledge_base.page_create" ? "knowledge_base.page_update" : "mental_model.refresh";
       return hintFor(
         "ambiguous_target",
-        `create 不能拿一个已存在的叶子「${leaf}」当新名称；如果是要改已存在对象，请用 ${followup}。`,
+        t("direct.create_generated_leaf", { leaf, followup }),
         followup === "knowledge_base.page_update"
-          ? `{"action":"knowledge_base.page_update","target":"${target.view.matched.path}","refresh":true}`
-          : `{"action":"${followup}","target":"${target.view.matched.path}"}`,
+          ? t("direct.suggest.update_refresh_target", { target: target.view.matched.path })
+          : t("direct.suggest.target_with_example", {
+              action: followup,
+              target: target.view.matched.path,
+            }),
       );
     }
     if (fields.name !== null && fields.name !== leaf) {
       return hintFor(
         "ambiguous_target",
-        `target 里的名称「${leaf}」与 name「${fields.name}」不一致：两个名称必须一致或只给一个。`,
-        `{"action":"${action}","target":"<bank>","name":"${fields.name}","sourceQuery":"<取材问题>"}`,
+        t("direct.conflict_name", { leaf, name: fields.name }),
+        t("direct.suggest.create_named", { action, name: fields.name }),
       );
     }
   }
@@ -612,8 +623,15 @@ function resolveTarget(raw: string | undefined, policy: ToolPlanningPolicy, acti
       kind: "hint",
       hint: hintFor(
         "ambiguous_target",
-        `target「${raw}」指向 ${matched.route.pattern}，不是 ${action} 能用的叶子类型。`,
-        `{"action":"${action}","target":"${expectedTargetExample(action, policy)}"}`,
+        t("direct.wrong_leaf_type", {
+          target: raw,
+          pattern: matched.route.pattern,
+          action,
+        }),
+        t("direct.suggest.target_with_example", {
+          action,
+          target: expectedTargetExample(action, policy),
+        }),
       ),
     };
   }
@@ -624,8 +642,8 @@ function resolveTarget(raw: string | undefined, policy: ToolPlanningPolicy, acti
       kind: "hint",
       hint: hintFor(
         "ambiguous_target",
-        `target「${raw}」是插件级地址，${action} 需要一个记忆库。`,
-        `{"action":"${action}","target":"<bank>"}`,
+        t("direct.plugin_level_target", { target: raw, action }),
+        t("direct.suggest.bank_target", { action }),
       ),
     };
   }
@@ -690,8 +708,8 @@ function selectBanks(action: ToolActionId, target: ResolvedTarget, policy: ToolP
         status: "hint",
         hint: hintFor(
           "recall_disabled",
-          `库 ${bank.id} 的 recall.enabled=false，工具召回不会隐式开启它；显式浏览仍可读资源树。`,
-          `read hindsight://${bank.id}`,
+          t("direct.bank_recall_disabled", { bank: bank.id }),
+          t("direct.suggest.read_bank", { bank: bank.id }),
         ),
       };
     }
@@ -715,9 +733,12 @@ function selectBanks(action: ToolActionId, target: ResolvedTarget, policy: ToolP
       hint: hintFor(
         "ambiguous_bank",
         policy.banks.length === 0
-          ? "没有配置任何记忆库，这个动作无从派发。"
-          : `${action} 需要恰好一个库，但当前有多个（${policy.banks.map((bank) => bank.id).join(", ")}）；direct 路径不会替你挑库。`,
-        `{"action":"${action}","target":"<bank>"}`,
+          ? t("direct.no_banks_dispatch")
+          : t("direct.multiple_banks", {
+              action,
+              banks: policy.banks.map((bank) => bank.id).join(", "),
+            }),
+        t("direct.suggest.bank_target", { action }),
       ),
     };
   }
@@ -729,7 +750,7 @@ function selectRecallBanks(policy: ToolPlanningPolicy): BankSelectionResult {
   if (policy.recallMode === "off") {
     return {
       status: "hint",
-      hint: hintFor("recall_disabled", "recallMode=off：工具召回与所有自动检索都已关闭；显式 reflect 仍可用。", '{"action":"reflect","target":"<bank>","query":"<问题>"}'),
+      hint: hintFor("recall_disabled", t("direct.recall_mode_off"), t("direct.suggest.reflect")),
     };
   }
   const eligible = policy.banks.filter((bank) => bank.recall.enabled);
@@ -739,9 +760,9 @@ function selectRecallBanks(policy: ToolPlanningPolicy): BankSelectionResult {
       hint: hintFor(
         "recall_disabled",
         policy.banks.length === 0
-          ? "没有配置记忆库，无法召回。"
-          : "没有开启 recall.enabled 的记忆库：联邦召回不会隐式扫过被禁用的库。",
-        "在配置里为要召回的库打开 recall.enabled，或显式指定一个开启的库。",
+          ? t("direct.no_banks_recall")
+          : t("direct.no_enabled_banks"),
+        t("direct.suggest.enable_recall"),
       ),
     };
   }
@@ -759,29 +780,31 @@ export function writeGate(
   if (readOnly) {
     return hintFor(
       "readonly_subagent_guard",
-      `${action} 是写操作，当前会话处于只读子代理环境；写入必须在 main 会话里发生。`,
-      "把结论与目标库交回 main 会话，由它发起这次写入。",
+      t("direct.readonly_write", { action }),
+      t("direct.suggest.hand_back"),
     );
   }
   if (bank.access !== "read-write") {
     return hintFor(
       "ambiguous_bank",
-      `库 ${bank.id} 的 access=${bank.access}，写操作被拒绝；direct 路径不会再试别的库。`,
-      `{"action":"${action}","target":"<可写 bank>"}`,
+      t("direct.bank_read_only", { bank: bank.id, access: bank.access }),
+      t("direct.suggest.writable_bank", { action }),
     );
   }
   if (action === "retain" && bank.retain.mode === "off") {
     return hintFor(
       "ambiguous_bank",
-      `库 ${bank.id} 的 retain.mode=off，不接受新记忆。`,
-      `{"action":"retain","target":"<接受写入的 bank>","content":"<正文>"}`,
+      t("direct.bank_retain_off", { bank: bank.id }),
+      t("direct.suggest.retain_writable"),
     );
   }
   if (!explicitTarget && bank.retain.autoTarget === false) {
     return hintFor(
       "ambiguous_bank",
-      `库 ${bank.id} 设置了 retain.autoTarget=false：只有原始调用方显式点名这个库才允许写入，分类器猜出来的库不算。`,
-      `{"action":"${action}","target":"${bank.id}"${action === "retain" ? ',"content":"<正文>"' : ""}}`,
+      t("direct.bank_auto_target_false", { bank: bank.id }),
+      action === "retain"
+        ? t("direct.suggest.explicit_bank_retain", { action, bank: bank.id })
+        : t("direct.suggest.explicit_bank", { action, bank: bank.id }),
     );
   }
   return null;
@@ -801,7 +824,7 @@ function planReadWithView(input: HindsightToolInput, target: ResolvedTarget, pol
   if (target.kind !== "ok") {
     return hintPlan(
       policy,
-      hintFor("ambiguous_target", "read 需要一个已登记的资源门牌。", '{"action":"read","target":"hindsight://<bank>/…"}'),
+      hintFor("ambiguous_target", t("direct.read_needs_target_short"), t("direct.suggest.read")),
       "read",
     );
   }
@@ -810,8 +833,8 @@ function planReadWithView(input: HindsightToolInput, target: ResolvedTarget, pol
       policy,
       hintFor(
         "readonly_subagent_guard",
-        `「${target.view.matched.path}」是 main 专属视图，只读子代理不能读。`,
-        "在 main 会话里读这个门牌，或改读该库的公开视图。",
+        t("direct.main_view_readonly", { path: target.view.matched.path }),
+        t("direct.suggest.main_view"),
       ),
       "read",
     );
@@ -894,8 +917,8 @@ function missingQueryPlan(policy: ToolPlanningPolicy): ToolPlan {
     policy,
     hintFor(
       "unresolved_intent",
-      "missing_query: 召回需要一个非空查询词；裸 recall 不会变成一次全域宽召回。",
-      '{"action":"recall","query":"<要查的关键词或问题>"}',
+      t("direct.missing_query_bare"),
+      t("direct.suggest.recall_query"),
     ),
     policy.recallMode === "subagent" ? "exec" : "read",
   );
@@ -954,18 +977,20 @@ function planIntentRetain(input: LegacyIntentInput, target: string | undefined, 
 
 interface MutationMatch {
   readonly action: ToolActionId;
-  readonly label: string;
+  readonly label: MessageKey;
   readonly example: string;
   readonly effect: "exec";
   /** 原文里出现并列/串行标记：这类输入必须拆成独立调用。 */
   readonly compound: boolean;
+  /** meta.help 归因：非 Hindsight 操作，或未指定具体写入动作。 */
+  readonly helpKind?: "not_hindsight" | "unspecified";
 }
 
 interface MutationRule {
   readonly pattern: RegExp;
   readonly action: ToolActionId;
-  readonly label: string;
-  readonly example: string;
+  readonly label: MessageKey;
+  readonly example: () => string;
 }
 
 const COMPOUND = /[;；]|然后|接着|随后|再然后|\bthen\b|\bafter\s+that\b/i;
@@ -974,62 +999,62 @@ const MUTATION_RULES: readonly MutationRule[] = [
   {
     pattern: /(?:取消|撤销|终止|cancel)[^\n]{0,16}(?:任务|operation)|(?:任务|operation)[^\n]{0,12}(?:取消|撤销|cancel)/i,
     action: "operation.cancel",
-    label: "取消异步任务",
-    example: '{"action":"operation.cancel","target":"<bank>","id":"<任务 id>"}',
+    label: "direct.mutation.label.cancel_operation",
+    example: () => t("direct.suggest.operation", { action: "operation.cancel" }),
   },
   {
     pattern: /(?:删除|删掉|移除|delete|remove)[^\n]{0,12}(?:文档|document)|(?:文档|document)[^\n]{0,12}(?:删除|删掉|移除|delete|remove)/i,
     action: "document.delete",
-    label: "删除文档",
-    example: '{"action":"document.delete","target":"<bank>","id":"<文档 id>"}',
+    label: "direct.mutation.label.document_delete",
+    example: () => t("direct.suggest.document_delete"),
   },
   {
     pattern: /(?:删除|删掉|移除|delete|remove)[^\n]{0,12}(?:知识页|页面|旧页|page)|(?:知识页|页面|旧页)[^\n]{0,12}(?:删除|删掉|移除|delete|remove)/i,
     action: "knowledge_base.page_delete",
-    label: "删除知识页",
-    example: '{"action":"knowledge_base.page_delete","target":"<bank>","lookupName":"<页名>"}',
+    label: "direct.mutation.label.page_delete",
+    example: () => t("direct.suggest.page_lookup", { action: "knowledge_base.page_delete" }),
   },
   {
     pattern: /(?:新建|创建|建立|create|new)[^\n]{0,12}(?:文件夹|目录|folder)|(?:建|建一个|建个)[^\n]{0,8}(?:目录|文件夹)/i,
     action: "knowledge_base.folder_create",
-    label: "新建文件夹",
-    example: '{"action":"knowledge_base.folder_create","target":"<bank>","name":"<文件夹名>"}',
+    label: "direct.mutation.label.folder_create",
+    example: () => t("direct.suggest.folder_create"),
   },
   {
     pattern: /(?:新建|创建|建立|建一篇|建一页|写一篇|create|new)[^\n]{0,12}(?:知识页|页面|page)/i,
     action: "knowledge_base.page_create",
-    label: "新建知识页",
-    example: '{"action":"knowledge_base.page_create","target":"<bank>","name":"<标题>","sourceQuery":"<取材问题>"}',
+    label: "direct.mutation.label.page_create",
+    example: () => t("direct.suggest.create", { action: "knowledge_base.page_create" }),
   },
   {
     pattern: /(?:更新|修改|补充|改名|重命名|刷新|重建|重新生成|重新构建|重新归纳|rename|update|refresh|rebuild)[^\n]{0,12}(?:知识页|页面|page)|(?:知识页|页面)[^\n]{0,12}(?:更新|修改|补充|改名|重命名|刷新|重建|refresh)/i,
     action: "knowledge_base.page_update",
-    label: "更新知识页",
-    example: '{"action":"knowledge_base.page_update","target":"<bank>","lookupName":"<页名>","name":"<新标题>"}',
+    label: "direct.mutation.label.page_update",
+    example: () => t("direct.suggest.page_update"),
   },
   {
     pattern: /(?:新建|创建|建立|登记|建一个|create|new)[^\n]{0,16}(?:心智模型|mental\s*model)/i,
     action: "mental_model.create",
-    label: "新建心智模型",
-    example: '{"action":"mental_model.create","target":"<bank>","name":"<名称>","sourceQuery":"<取材问题>"}',
+    label: "direct.mutation.label.model_create",
+    example: () => t("direct.suggest.create", { action: "mental_model.create" }),
   },
   {
     pattern: /(?:刷新|重建|重新归纳|重新生成|refresh|rebuild)[^\n]{0,16}(?:心智模型|mental\s*model)|(?:心智模型)[^\n]{0,12}(?:刷新|重建|refresh)/i,
     action: "mental_model.refresh",
-    label: "刷心智模型",
-    example: '{"action":"mental_model.refresh","target":"<bank>","lookupName":"<模型名>"}',
+    label: "direct.mutation.label.model_refresh",
+    example: () => t("direct.suggest.model_lookup", { action: "mental_model.refresh" }),
   },
   {
     pattern: /(?:删除|删掉|注销|delete|remove)[^\n]{0,12}(?:心智模型|mental\s*model)/i,
     action: "mental_model.delete",
-    label: "删除心智模型",
-    example: '{"action":"mental_model.delete","target":"<bank>","lookupName":"<模型名>"}',
+    label: "direct.mutation.label.model_delete",
+    example: () => t("direct.suggest.model_lookup", { action: "mental_model.delete" }),
   },
   {
     pattern: /(?:保存|写入|存到|存入|记录|沉淀|收录|存档|记住|retain|save|store|remember)[^\n]{0,40}(?:记忆|库|bank|knowledge|vault)|(?:记忆|库|bank)[^\n]{0,20}(?:保存|写入|记录|沉淀|收录|存档|retain|save)/i,
     action: "retain",
-    label: "沉淀正文",
-    example: '{"action":"retain","target":"<bank>","content":"<正文>"}',
+    label: "direct.mutation.label.retain",
+    example: () => t("direct.suggest.retain_content"),
   },
 ];
 
@@ -1053,14 +1078,21 @@ function detectMutation(intent: string): MutationMatch | null {
   const compound = COMPOUND.test(text);
   for (const rule of MUTATION_RULES) {
     if (rule.pattern.test(text)) {
-      return { action: rule.action, label: rule.label, example: rule.example, effect: "exec", compound };
+      return {
+        action: rule.action,
+        label: rule.label,
+        example: rule.example(),
+        effect: "exec",
+        compound,
+      };
     }
   }
 
   if (LOCAL_REWRITE.test(text) && !MEMORY_NOUN.test(text)) {
     return {
       action: "meta.help",
-      label: "非 Hindsight 操作",
+      label: "direct.mutation.label.not_hindsight",
+      helpKind: "not_hindsight",
       example: '{"action":"meta.help"}',
       effect: "exec",
       compound,
@@ -1070,8 +1102,9 @@ function detectMutation(intent: string): MutationMatch | null {
   if (GENERIC_MUTATION.test(text) && MEMORY_NOUN.test(text)) {
     return {
       action: "meta.help",
-      label: "未指定具体写入动作",
-      example: '{"action":"retain","target":"<bank>","content":"<正文>"}',
+      label: "direct.mutation.label.unspecified_write",
+      helpKind: "unspecified",
+      example: t("direct.suggest.retain_content"),
       effect: "exec",
       compound,
     };
@@ -1080,7 +1113,8 @@ function detectMutation(intent: string): MutationMatch | null {
   if (GENERIC_MUTATION.test(text)) {
     return {
       action: "meta.help",
-      label: "非 Hindsight 操作",
+      label: "direct.mutation.label.not_hindsight",
+      helpKind: "not_hindsight",
       example: '{"action":"meta.help"}',
       effect: "exec",
       compound,
@@ -1092,20 +1126,21 @@ function detectMutation(intent: string): MutationMatch | null {
 
 function mutationHint(mutation: MutationMatch, policy: ToolPlanningPolicy, target: string | undefined): HeuristicHint {
   const example = withTarget(mutation.example, target);
+  const label = t(mutation.label);
   if (mutation.action === "meta.help") {
     return hintFor(
       "unresolved_intent",
-      mutation.label === "非 Hindsight 操作"
-        ? "这句话不是 Hindsight 的记忆/知识库操作；本工具不会把它改写成一次写入。可用动作见 meta.help。"
-        : `${mutation.label}：direct 路由不从自然语言猜写入。要操作 Hindsight，请用显式 action；要查看用法，调用 {"action":"meta.help"}。`,
+      mutation.helpKind === "not_hindsight"
+        ? t("direct.mutation_not_hindsight")
+        : t("direct.mutation_generic", { label }),
       example,
     );
   }
   return hintFor(
     "unresolved_intent",
     mutation.compound
-      ? `这句话里有多件事（${mutation.label}）：单次 hindsight 调用只做一个动作，请拆成独立调用，例如 ${mutation.action}。`
-      : `「${mutation.label}」是写操作（${mutation.action}）；direct 路由不会按话题相似度猜一次写入，请改用显式 action。`,
+      ? t("direct.mutation_compound", { label, action: mutation.action })
+      : t("direct.mutation_write", { label, action: mutation.action }),
     example,
   );
 }
@@ -1131,7 +1166,11 @@ function planFreeRecall(intent: string, target: string | undefined, policy: Tool
   if (text.length === 0) {
     return hintPlan(
       policy,
-      hintFor("unresolved_intent", "intent 不能为空：要么给 action，要么给一句要查的记忆问题。", '{"action":"recall","query":"<问题>"}'),
+      hintFor(
+        "unresolved_intent",
+        t("direct.intent_empty"),
+        t("direct.suggest.recall_question"),
+      ),
       "read",
     );
   }
@@ -1149,45 +1188,76 @@ function planFreeRecall(intent: string, target: string | undefined, policy: Tool
 
 function ambiguousTargetHint(target: string, policy: ToolPlanningPolicy): HeuristicHint {
   const banks = policy.banks.map((bank) => bank.id);
+  const firstBank = banks[0];
   return hintFor(
     "ambiguous_target",
-    `target「${target}」不是一个可识别的记忆门牌。${banks.length === 0 ? "当前没有配置记忆库。" : `可用短名：${banks.join(", ")}。`}`,
-    banks.length === 0 ? "先在配置里登记记忆库。" : `{"action":"recall","target":"${banks[0]}","query":"<问题>"}`,
+    t("direct.ambiguous_target", {
+      target,
+      banks:
+        firstBank === undefined
+          ? t("direct.no_banks_short")
+          : t("direct.available_banks", { banks: banks.join(", ") }),
+    }),
+    firstBank === undefined
+      ? t("direct.suggest.register_bank")
+      : t("direct.suggest.recall_bank", { bank: firstBank }),
   );
 }
 
 function unknownTargetHint(raw: string): HeuristicHint {
   return hintFor(
     "ambiguous_target",
-    `target「${raw}」不是已登记的资源路径。`,
-    '{"action":"read","target":"hindsight://<bank>/…"}',
+    t("direct.unknown_target", { target: raw }),
+    t("direct.suggest.read"),
   );
 }
 
 function unknownBankHint(name: string, policy: ToolPlanningPolicy): HeuristicHint {
   const banks = policy.banks.map((bank) => bank.id);
+  const firstBank = banks[0];
   return hintFor(
     "ambiguous_target",
-    `target 里的库「${name}」不在配置里。${banks.length === 0 ? "当前没有配置记忆库。" : `可用短名：${banks.join(", ")}。`}`,
-    banks.length === 0 ? "先在配置里登记记忆库。" : `{"action":"recall","target":"${banks[0]}","query":"<问题>"}`,
+    t("direct.unknown_bank", {
+      bank: name,
+      banks:
+        firstBank === undefined
+          ? t("direct.no_banks_short")
+          : t("direct.available_banks", { banks: banks.join(", ") }),
+    }),
+    firstBank === undefined
+      ? t("direct.suggest.register_bank")
+      : t("direct.suggest.recall_bank", { bank: firstBank }),
   );
 }
 
 function ambiguousWriteBankHint(action: ToolActionId, candidates: readonly BankConfig[], all: readonly BankConfig[]): HeuristicHint {
   if (all.length === 0) {
-    return hintFor("ambiguous_bank", "没有配置任何记忆库，写操作无处落地。", "先在配置里登记一个可写记忆库。");
+    return hintFor(
+      "ambiguous_bank",
+      t("direct.no_banks_write"),
+      t("direct.suggest.register_writable_bank"),
+    );
   }
   if (candidates.length === 0) {
     return hintFor(
       "ambiguous_bank",
-      `${action} 没有候选库：配置里的库（${all.map((bank) => bank.id).join(", ")}）要么只读，要么 retain.mode=off，要么声明了 autoTarget:false（需要显式 target）。`,
-      `{"action":"${action}","target":"<可写 bank>","content":"<正文>"}`,
+      t("direct.no_write_candidates", {
+        action,
+        banks: all.map((bank) => bank.id).join(", "),
+      }),
+      t("direct.suggest.write_candidate", { action }),
     );
   }
+  const bank = candidates[0]?.id ?? "<bank>";
   return hintFor(
     "ambiguous_bank",
-    `有多个可写库（${candidates.map((bank) => bank.id).join(", ")}）都能接这次 ${action}；direct 路径不会按主题替你挑库。`,
-    `{"action":"${action}","target":"${candidates[0]?.id ?? "<bank>"}"${action === "retain" ? ',"content":"<正文>"' : ""}}`,
+    t("direct.multiple_write_banks", {
+      banks: candidates.map((candidate) => candidate.id).join(", "),
+      action,
+    }),
+    action === "retain"
+      ? t("direct.suggest.pick_bank_retain", { action, bank })
+      : t("direct.suggest.pick_bank", { action, bank }),
   );
 }
 
@@ -1200,17 +1270,17 @@ function expectedTargetExample(action: ToolActionId, policy: ToolPlanningPolicy)
     case "knowledge_base.get":
     case "knowledge_base.page_delete":
     case "knowledge_base.page_update":
-      return `hindsight://${bank}/knowledge-base/pages/<页 id>`;
+      return t("direct.example.page", { bank });
     case "mental_model.get":
     case "mental_model.refresh":
     case "mental_model.delete":
-      return `hindsight://${bank}/mental-models/<模型 id>`;
+      return t("direct.example.model", { bank });
     case "operation.get":
     case "operation.cancel":
-      return `hindsight://${bank}/operations/<任务 id>`;
+      return t("direct.example.operation", { bank });
     case "document.delete":
     case "retain":
-      return `hindsight://${bank}/documents/<文档 id>`;
+      return t("direct.example.document", { bank });
     default:
       return `hindsight://${bank}`;
   }

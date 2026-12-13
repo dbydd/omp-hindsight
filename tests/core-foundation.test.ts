@@ -357,7 +357,7 @@ describe("config: 非法输入", () => {
   test("配置根不是对象", () => {
     expect(parseConfig("http://x")).toEqual({
       ok: false,
-      problems: [{ key: "", message: "配置根必须是对象" }],
+      problems: [{ key: "", message: "The configuration root must be an object" }],
     });
     expect(parseConfig(null).ok).toBe(false);
     expect(parseConfig([]).ok).toBe(false);
@@ -380,34 +380,34 @@ describe("config: 非法输入", () => {
   test("类型不符按 CONFIG_KEYS 的类型报错", () => {
     expect(problemsOf(broken("global", "baseUrl", 42))[0]).toEqual({
       key: "baseUrl",
-      message: "类型必须是 string",
+      message: "Type must be string",
     });
     expect(problemsOf(broken("global", "recallContextTurns", "2"))[0]).toEqual({
       key: "recallContextTurns",
-      message: "类型必须是 number",
+      message: "Type must be number",
     });
     expect(problemsOf(broken("global", "recallContextTurns", Number.NaN))[0]?.key).toBe(
       "recallContextTurns",
     );
     expect(problemsOf(broken("global", "persistDisplay", "yes"))[0]?.message).toBe(
-      "类型必须是 boolean",
+      "Type must be boolean",
     );
     expect(problemsOf(broken("global", "recallContextRoles", ["user", 3]))[0]?.message).toBe(
-      "类型必须是 string[]",
+      "Type must be string[]",
     );
   });
 
   test("枚举约束按 constraint 文本报可取值", () => {
     expect(problemsOf(broken("bank", "access", "write"))[0]).toEqual({
       key: "banks[0].access",
-      message: "取值必须是 read | read-write",
+      message: "Value must be one of read | read-write",
     });
     expect(problemsOf(broken("bank", "retain", { mode: "always", scopes: "per_tag" }))[0]).toEqual({
       key: "banks[0].retain.mode",
-      message: "取值必须是 manual | decision | auto | off",
+      message: "Value must be one of manual | decision | auto | off",
     });
     expect(problemsOf(broken("global", "logLevel", "trace"))[0]?.message).toBe(
-      "取值必须是 debug | info | warn | error",
+      "Value must be one of debug | info | warn | error",
     );
     expect(problemsOf(broken("bank", "recall", { tagsMatch: "some" }))[0]?.key).toBe(
       "banks[0].recall.tagsMatch",
@@ -479,7 +479,7 @@ describe("config: 非法输入", () => {
       const normalized = key.replace(/\[\d+\]/g, "[]");
       const found = Object.keys(CONFIG_KEYS).includes(normalized);
       // 未登记的键正是报错对象：它必须被明确标成拼写错误，而不是悄悄放过。
-      const reportedAsUnknown = problem.message.startsWith("未登记的配置键");
+      const reportedAsUnknown = problem.message.startsWith("Unregistered config key");
       expect(found || containers[normalized] === true || reportedAsUnknown).toBe(true);
     }
   });
@@ -649,9 +649,9 @@ describe("paths: 生成与本地文件反解", () => {
 
   test("buildPath 拒绝未登记的路由与缺失参数", () => {
     expect(() => buildPath(":bank/unknown/:id", { bank: "vault", id: "x" })).toThrow(
-      /未登记的资源树路由/,
+      /Unregistered resource route/,
     );
-    expect(() => buildPath(":bank/documents/:doc", { bank: "vault" })).toThrow(/缺少参数 doc/);
+    expect(() => buildPath(":bank/documents/:doc", { bank: "vault" })).toThrow(/missing parameter doc/);
   });
 
   test("buildPath 的结果能被 matchPath 认回路由", () => {
@@ -725,7 +725,7 @@ describe("render: 文档与分块", () => {
 
     expect(text).toContain("# 2026-03/deploy-notes.md");
     expect(text).toContain(
-      "> [Local File Anchor]: /Users/me/notes/deploy.md (Exists: true)",
+      "> [Local File Anchor]: /Users/me/notes/deploy.md (exists: true)",
     );
     expect(text).toContain("- Bank: `vault`");
     expect(text).toContain("- Path: `hindsight://vault/documents/2026-03/deploy-notes.md`");
@@ -873,9 +873,9 @@ describe("render: 运维视图", () => {
     expect(text).toContain("- Pending: 1");
     expect(text).toContain("- Failed: 1");
     expect(text).toContain("- Corrupt: 1");
-    expect(text).toContain("`hindsight://queue/q-pending` — bank `vault`, queued, 1 attempts");
+    expect(text).toContain("`hindsight://queue/q-pending` — bank `vault`, queued, attempts: 1");
     expect(text).toContain("## Failed");
-    expect(text).toContain("`hindsight://queue/q-failed` — bank `vault`, failed, 1 attempts");
+    expect(text).toContain("`hindsight://queue/q-failed` — bank `vault`, failed, attempts: 1");
     expect(text).toContain("`broken.json` — unreadable payload, parked in failed/");
   });
 

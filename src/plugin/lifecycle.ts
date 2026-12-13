@@ -5,6 +5,7 @@
 
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CustomMessagePayload, ExtensionAPI, ExtensionContext, SessionCompactEvent } from "@oh-my-pi/pi-coding-agent";
+import { resolveLocale, withLocale, type Locale } from "../core/i18n.ts";
 import { getBuiltinPromptPack, loadPromptPack } from "../core/prompt-pack.ts";
 import type { QueueRunReport } from "../core/queue.ts";
 import type { HindsightConfig } from "../core/types.ts";
@@ -222,6 +223,11 @@ function isMainHook(ctx: ExtensionContext): boolean {
   return mainIdentity(ctx);
 }
 
+/** 钩子里的文案跟随该会话已装配运行时的语言；装配前按环境检测。 */
+function localeFor(ctx: ExtensionContext): Locale {
+  return runtimeFor(ctx)?.locale ?? resolveLocale("auto");
+}
+
 export function registerLifecycle(pi: ExtensionAPI, recall?: RecallService): void {
   setRuntimeLogger(pi.logger);
   const host = createLifecycleHost(pi);
@@ -268,129 +274,143 @@ export function registerLifecycle(pi: ExtensionAPI, recall?: RecallService): voi
     }
   }
 
-  pi.on("session_start", async (_event, ctx) => {
-    if (ctx.agent.kind === "sub") {
-      await startChild(ctx, pi);
-      active = { sessionId: sessionId(ctx), sessionFile: ctx.sessionManager.getSessionFile(), runtime: runtimeFor(ctx) };
-      return;
-    }
-    retireActive();
-    await startMain(ctx);
-  });
-
-  pi.on("session_switch", async (event, ctx) => {
-    retirePrevious(ctx, event.previousSessionFile);
-    if (ctx.agent.kind !== "main") return;
-    // INV-16: switching initializes the runtime but never performs passive recall.
-    await startMain(ctx);
-  });
-
-  pi.on("session_shutdown", (_event, ctx) => {
-    if (retireActive() !== undefined) return;
-    const runtime = runtimeFor(ctx);
-    const id = ctx.sessionManager.getSessionId();
-    if (id !== undefined) retireSession(id, runtime, ctx.sessionManager.getSessionFile());
-  });
-
-  // The pre-compact fork copies the full conversation; recall must never block or cancel compaction.
-  pi.on("session_before_compact", async (event, ctx) => {
-    const runtime = runtimeFor(ctx);
-    if (runtime === undefined || recall === undefined) return;
-    const config = runtime.config;
-    if (!isMainHook(ctx) || config.recallMode === "off" || !config.passiveTriggers.includes("post-compaction")) return;
-    const anchorId = event.preparation?.firstKeptEntryId ?? ctx.sessionManager.getLeafId() ?? "compact";
-    const run = recall.request(ctx, runtime, {
-      trigger: "post-compaction",
-      query: event.customInstructions?.trim() ?? "",
-      banks: config.banks.filter((bank) => bank.recall.enabled),
-      anchorId,
-    }).then((dispatch) => {
-      if (runtimeFor(ctx) !== runtime) {
-        recall.retire(sessionId(ctx));
+  pi.on("session_start", async (_event, ctx) =>
+    withLocale(localeFor(ctx), async () => {
+      if (ctx.agent.kind === "sub") {
+        await startChild(ctx, pi);
+        active = { sessionId: sessionId(ctx), sessionFile: ctx.sessionManager.getSessionFile(), runtime: runtimeFor(ctx) };
         return;
       }
-      if (dispatch.kind === "inline" && dispatch.message !== undefined) deliverInline(pi, dispatch.message);
-    }).catch((error) => pi.logger.warn("hindsight.lifecycle.compaction_recall_failed", { error: describe(error) }));
-    // A native subagent dispatch only stages the fork and returns once the task is accepted, so
-    // awaiting it snapshots the pre-compaction transcript before the compactor rewrites it.
-    // Inline engines can wait on HTTP/judge calls; never let those stall compaction.
-    if (config.recallMode === "subagent") await run;
-    else void run;
-  });
+      retireActive();
+      await startMain(ctx);
+    }),
+  );
 
-  pi.on("session_compact", async (_event: SessionCompactEvent, ctx) => {
-    const state = stateFor(ctx, true)!;
-    resetState(state);
-    if (runtimeFor(ctx) === undefined) return;
-    // Maintenance is independent of recall and remains main-only.
-    if (ctx.agent.kind === "main") {
-      try {
-        await drainRetryQueue(ctx);
-      } catch (error) {
-        pi.logger.warn("hindsight.lifecycle.drain_failed", { error: describe(error) });
+  pi.on("session_switch", async (event, ctx) =>
+    withLocale(localeFor(ctx), async () => {
+      retirePrevious(ctx, event.previousSessionFile);
+      if (ctx.agent.kind !== "main") return;
+      // INV-16: switching initializes the runtime but never performs passive recall.
+      await startMain(ctx);
+    }),
+  );
+
+  pi.on("session_shutdown", (_event, ctx) =>
+    withLocale(localeFor(ctx), () => {
+      if (retireActive() !== undefined) return;
+      const runtime = runtimeFor(ctx);
+      const id = ctx.sessionManager.getSessionId();
+      if (id !== undefined) retireSession(id, runtime, ctx.sessionManager.getSessionFile());
+    }),
+  );
+
+  // The pre-compact fork copies the full conversation; recall must never block or cancel compaction.
+  pi.on("session_before_compact", async (event, ctx) =>
+    withLocale(localeFor(ctx), async () => {
+      const runtime = runtimeFor(ctx);
+      if (runtime === undefined || recall === undefined) return;
+      const config = runtime.config;
+      if (!isMainHook(ctx) || config.recallMode === "off" || !config.passiveTriggers.includes("post-compaction")) return;
+      const anchorId = event.preparation?.firstKeptEntryId ?? ctx.sessionManager.getLeafId() ?? "compact";
+      const run = recall.request(ctx, runtime, {
+        trigger: "post-compaction",
+        query: event.customInstructions?.trim() ?? "",
+        banks: config.banks.filter((bank) => bank.recall.enabled),
+        anchorId,
+      }).then((dispatch) => {
+        if (runtimeFor(ctx) !== runtime) {
+          recall.retire(sessionId(ctx));
+          return;
+        }
+        if (dispatch.kind === "inline" && dispatch.message !== undefined) deliverInline(pi, dispatch.message);
+      }).catch((error) => pi.logger.warn("hindsight.lifecycle.compaction_recall_failed", { error: describe(error) }));
+      // A native subagent dispatch only stages the fork and returns once the task is accepted, so
+      // awaiting it snapshots the pre-compaction transcript before the compactor rewrites it.
+      // Inline engines can wait on HTTP/judge calls; never let those stall compaction.
+      if (config.recallMode === "subagent") await run;
+      else void run;
+    }),
+  );
+
+  pi.on("session_compact", async (_event: SessionCompactEvent, ctx) =>
+    withLocale(localeFor(ctx), async () => {
+      const state = stateFor(ctx, true)!;
+      resetState(state);
+      if (runtimeFor(ctx) === undefined) return;
+      // Maintenance is independent of recall and remains main-only.
+      if (ctx.agent.kind === "main") {
+        try {
+          await drainRetryQueue(ctx);
+        } catch (error) {
+          pi.logger.warn("hindsight.lifecycle.drain_failed", { error: describe(error) });
+        }
       }
-    }
-  });
+    }),
+  );
 
-  pi.on("context", async (event, ctx) => {
-    const runtime = runtimeFor(ctx);
-    if (runtime === undefined || recall === undefined) return;
-    const config = runtime.config;
-    if (!isMainHook(ctx) || config.recallMode === "off" || !config.passiveTriggers.includes("context")) return;
-    const state = stateFor(ctx, true)!;
-    state.turns += 1;
-    const prompt = lastUserMessageContent(event.messages);
-    if (prompt === undefined || isTrivialPrompt(prompt)) return;
-    if (!passGate(state, config, false)) return;
-    const key = `${runtime.generation}|${config.banks.map((bank) => bank.id).join(",")}|${prompt}`;
-    const prior = cached(state, key);
-    if (prior !== undefined) return { messages: patchContextMessages(event.messages, prior, config.recallInjectPosition) };
-    const samples = sampleBranch(ctx, config);
-    const built = buildAdaptiveRecallQuery(prompt, config, {
-      lastTurn: config.recallContextStrategy === "adaptive" ? samples.lastTurn : undefined,
-      taskContext: samples.taskContext,
-    });
-    if (built.query.trim().length === 0 || state.debounce?.unchanged(built.query) === true) return;
-    const request = requestInline(pi, recall, ctx, runtime, state, built, "context");
-    // Subagent dispatch must not block the outbound turn; inline results transform it as custom messages.
-    if (config.recallMode === "subagent") {
-      void request.catch((error) => pi.logger.warn("hindsight.lifecycle.context_recall_failed", { error: describe(error) }));
-      return;
-    }
-    const message = await request;
-    if (message === undefined) return;
-    state.injectedThisSession += 1;
-    recordInjected(state, message);
-    remember(state, key, message);
-    return { messages: patchContextMessages(event.messages, message, config.recallInjectPosition) };
-  });
-
-  pi.on("turn_end", async (event, ctx) => {
-    const runtime = runtimeFor(ctx);
-    if (runtime === undefined || recall === undefined) return;
-    const config = runtime.config;
-    if (!isMainHook(ctx) || config.recallMode === "off" || !config.passiveTriggers.includes("turn-end")) return;
-    const state = stateFor(ctx, true)!;
-    state.turns += 1;
-    if (!passGate(state, config, true)) return;
-    const prompt = lastUserMessageContent(ctx.sessionManager.getBranch().flatMap((entry) => entry.type === "message" ? [entry.message] : []));
-    if (prompt === undefined || isTrivialPrompt(prompt)) return;
-    const samples = sampleBranch(ctx, config);
-    const built = buildAdaptiveRecallQuery(prompt, config, {
-      lastTurn: {
-        ...(config.recallContextStrategy === "adaptive" ? samples.lastTurn : {}),
-        assistant: textOfMessage(event.message, config.recallTurnSampleChars) || undefined,
-        toolResult: lastToolResult(event.toolResults, config.recallTurnSampleChars),
-      },
-      taskContext: samples.taskContext,
-    });
-    if (built.query.trim().length === 0 || state.debounce?.unchanged(built.query) === true) return;
-    const message = await requestInline(pi, recall, ctx, runtime, state, built, "turn-end");
-    if (message !== undefined) {
+  pi.on("context", async (event, ctx) =>
+    withLocale(localeFor(ctx), async () => {
+      const runtime = runtimeFor(ctx);
+      if (runtime === undefined || recall === undefined) return;
+      const config = runtime.config;
+      if (!isMainHook(ctx) || config.recallMode === "off" || !config.passiveTriggers.includes("context")) return;
+      const state = stateFor(ctx, true)!;
+      state.turns += 1;
+      const prompt = lastUserMessageContent(event.messages);
+      if (prompt === undefined || isTrivialPrompt(prompt)) return;
+      if (!passGate(state, config, false)) return;
+      const key = `${runtime.generation}|${config.banks.map((bank) => bank.id).join(",")}|${prompt}`;
+      const prior = cached(state, key);
+      if (prior !== undefined) return { messages: patchContextMessages(event.messages, prior, config.recallInjectPosition) };
+      const samples = sampleBranch(ctx, config);
+      const built = buildAdaptiveRecallQuery(prompt, config, {
+        lastTurn: config.recallContextStrategy === "adaptive" ? samples.lastTurn : undefined,
+        taskContext: samples.taskContext,
+      });
+      if (built.query.trim().length === 0 || state.debounce?.unchanged(built.query) === true) return;
+      const request = requestInline(pi, recall, ctx, runtime, state, built, "context");
+      // Subagent dispatch must not block the outbound turn; inline results transform it as custom messages.
+      if (config.recallMode === "subagent") {
+        void request.catch((error) => pi.logger.warn("hindsight.lifecycle.context_recall_failed", { error: describe(error) }));
+        return;
+      }
+      const message = await request;
+      if (message === undefined) return;
       state.injectedThisSession += 1;
       recordInjected(state, message);
-    }
-  });
+      remember(state, key, message);
+      return { messages: patchContextMessages(event.messages, message, config.recallInjectPosition) };
+    }),
+  );
+
+  pi.on("turn_end", async (event, ctx) =>
+    withLocale(localeFor(ctx), async () => {
+      const runtime = runtimeFor(ctx);
+      if (runtime === undefined || recall === undefined) return;
+      const config = runtime.config;
+      if (!isMainHook(ctx) || config.recallMode === "off" || !config.passiveTriggers.includes("turn-end")) return;
+      const state = stateFor(ctx, true)!;
+      state.turns += 1;
+      if (!passGate(state, config, true)) return;
+      const prompt = lastUserMessageContent(ctx.sessionManager.getBranch().flatMap((entry) => entry.type === "message" ? [entry.message] : []));
+      if (prompt === undefined || isTrivialPrompt(prompt)) return;
+      const samples = sampleBranch(ctx, config);
+      const built = buildAdaptiveRecallQuery(prompt, config, {
+        lastTurn: {
+          ...(config.recallContextStrategy === "adaptive" ? samples.lastTurn : {}),
+          assistant: textOfMessage(event.message, config.recallTurnSampleChars) || undefined,
+          toolResult: lastToolResult(event.toolResults, config.recallTurnSampleChars),
+        },
+        taskContext: samples.taskContext,
+      });
+      if (built.query.trim().length === 0 || state.debounce?.unchanged(built.query) === true) return;
+      const message = await requestInline(pi, recall, ctx, runtime, state, built, "turn-end");
+      if (message !== undefined) {
+        state.injectedThisSession += 1;
+        recordInjected(state, message);
+      }
+    }),
+  );
 }
 
 function deliverInline(pi: ExtensionAPI, message: CustomMessagePayload): void {

@@ -546,6 +546,7 @@ const CONFIG_KEYS_LITERAL = {
   decomposerRole:             { scope: "global", section: "legacy", type: "string", default: "smol", appliesTo: "legacy-judge", constraint: "用于入口长意图解构与切分的 omp 模型角色" },
   defaultRole:                { scope: "global", section: "advanced", type: "string", appliesTo: "bank-template" },
   logLevel:                   { scope: "global", section: "advanced", type: "string", default: "info", appliesTo: "diagnostics", constraint: "debug | info | warn | error" },
+  locale:                     { scope: "global", section: "advanced", type: "string", required: false, default: "auto", values: ["auto", "en", "zh"], appliesTo: "i18n", constraint: "UI 与运行时提示语言（auto 按 OMP_HINDSIGHT_LOCALE / LC_ALL / LC_MESSAGES / LANG 自动检测，默认英文）" },
 } as const satisfies Record<string, ConfigKeySpec>;
 
 export const CONFIG_KEYS: Readonly<Record<string, ConfigKeySpec>> = CONFIG_KEYS_LITERAL;

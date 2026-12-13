@@ -19,6 +19,7 @@ import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, resolve } from "node:path";
 import type { ContentBlock } from "@vectorize-io/hindsight-client";
+import { t } from "./i18n.ts";
 import { buildPath } from "./paths.ts";
 import type { RetainPayloadKind } from "./types.ts";
 
@@ -55,9 +56,6 @@ const DOCUMENT_MEDIA_TYPES: Record<string, string> = {
   pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 };
 
-const SUPPORTED_FORMS =
-  "图片 png/jpg/jpeg/gif/webp/bmp、文档 pdf/doc/docx/xls/xlsx/ppt/pptx、或 UTF-8 文本";
-
 /** 魔数优先：扩展名会撒谎，文件头不会。 */
 function detectForm(buffer: Buffer, filePath: string): AttachmentForm {
   const head = buffer.subarray(0, 12);
@@ -87,8 +85,7 @@ function detectForm(buffer: Buffer, filePath: string): AttachmentForm {
 function assertTextBuffer(buffer: Buffer, absolutePath: string): void {
   if (buffer.includes(0) || !isUtf8(buffer)) {
     throw new Error(
-      `${absolutePath} 不是可识别的图片或文档，也不是合法的 UTF-8 文本；` +
-        `支持的形式：${SUPPORTED_FORMS}。`,
+      t("payload.unrecognized_text", { path: absolutePath, forms: t("payload.supported_forms") }),
     );
   }
 }
@@ -117,7 +114,7 @@ async function readBytes(absolutePath: string): Promise<Buffer> {
     return await readFile(absolutePath);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`读取文件失败：${absolutePath}（${message}）`);
+    throw new Error(t("payload.read_failed", { path: absolutePath, message }));
   }
 }
 
@@ -128,7 +125,9 @@ type AttachmentKind =
 function assertAttachment(buffer: Buffer, absolutePath: string): AttachmentKind {
   const detected = detectForm(buffer, absolutePath);
   if (detected.form === "text") {
-    throw new Error(`${absolutePath} 既不是图片也不是文档，无法作为附件上传；支持的形式：${SUPPORTED_FORMS}。`);
+    throw new Error(
+      t("payload.not_attachment", { path: absolutePath, forms: t("payload.supported_forms") }),
+    );
   }
   return detected;
 }
@@ -211,7 +210,9 @@ async function attachmentBlock(absolutePath: string, sourceLabel: string): Promi
     buffer = await readFile(absolutePath);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`引用的文件不存在或不可读：${absolutePath}（来自 ${sourceLabel}；${message}）`);
+    throw new Error(
+      t("payload.reference_unreadable", { path: absolutePath, source: sourceLabel, message }),
+    );
   }
   const detected = assertAttachment(buffer, absolutePath);
   return {
@@ -387,7 +388,7 @@ export async function buildRetainPayloadFromFile(filePath: string, bank: string)
 
 export async function buildInlinePayload(text: string, bank: string, baseDir?: string): Promise<RetainPayload> {
   if (text.length === 0) return { content: "", payloadKind: "inline" };
-  const blocks = await buildReferenceBlocks(text, baseDir, "inline text", bank);
+  const blocks = await buildReferenceBlocks(text, baseDir, t("payload.inline_source"), bank);
   if (blocks !== null) return { content: blocks, payloadKind: "multimodal" };
   return { content: text, payloadKind: "inline" };
 }

@@ -58,6 +58,8 @@ export type JsonValue =
   | { readonly [key: string]: JsonValue };
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
+export type Locale = "en" | "zh";
+export type LocaleSetting = "auto" | Locale;
 export type BankAccess = "read" | "read-write";
 export type TagsMatch = "any" | "all" | "any_strict" | "all_strict" | "exact";
 export type RecallColdStart = "mental-models" | "recall" | "off";
@@ -183,6 +185,7 @@ export interface HindsightConfig {
   readonly decomposerRole: string;
   readonly defaultRole: string | null;
   readonly logLevel: LogLevel;
+  readonly locale: LocaleSetting;
 }
 
 /** 一条配置问题：key 定位到具体配置路径（数组项带下标），message 给出可执行结论。 */

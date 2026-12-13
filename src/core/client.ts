@@ -39,6 +39,7 @@ import {
   type VersionResponse,
 } from "@vectorize-io/hindsight-client";
 import { readApiKey } from "./config.ts";
+import { t } from "./i18n.ts";
 import type {
   CancelOperationResult,
   ChildOperationView,
@@ -71,7 +72,13 @@ export class HindsightRequestError extends Error {
   readonly statusCode: number | null;
 
   constructor(operation: string, statusCode: number | null, detail: string) {
-    super(`${operation} 失败（${statusCode ?? "无状态码"}）：${detail}`);
+    super(
+      t("client.request_failed", {
+        operation,
+        status: statusCode ?? t("client.no_status"),
+        detail,
+      }),
+    );
     this.name = "HindsightRequestError";
     this.statusCode = statusCode;
   }
@@ -83,7 +90,13 @@ export function isRetryableHindsightError(error: unknown): boolean {
 
 function errorForStatus(operation: string, statusCode: number | null, detail: string): Error {
   if (statusCode === null || statusCode === 429 || statusCode >= 500) {
-    return new HindsightUnavailableError(`${operation} 不可用（${statusCode ?? "无状态码"}）：${detail}`);
+    return new HindsightUnavailableError(
+      t("client.request_unavailable", {
+        operation,
+        status: statusCode ?? t("client.no_status"),
+        detail,
+      }),
+    );
   }
   return new HindsightRequestError(operation, statusCode, detail);
 }
@@ -97,14 +110,20 @@ function translateError(operation: string, error: unknown): Error {
   }
   if (error instanceof Error) {
     if (error.name === "TimeoutError") {
-      return new HindsightUnavailableError(`${operation} 超时：${error.message}`, { cause: error });
+      return new HindsightUnavailableError(
+        t("client.timeout", { operation, message: error.message }),
+        { cause: error },
+      );
     }
     if (error.name === "AbortError") {
-      return new HindsightRequestError(operation, null, "已取消");
+      return new HindsightRequestError(operation, null, t("client.cancelled"));
     }
-    return new HindsightUnavailableError(`${operation} 传输失败：${error.message}`, { cause: error });
+    return new HindsightUnavailableError(
+      t("client.transport_failed", { operation, message: error.message }),
+      { cause: error },
+    );
   }
-  return new HindsightUnavailableError(`${operation} 失败：${String(error)}`);
+  return new HindsightUnavailableError(t("client.failed", { operation, detail: String(error) }));
 }
 
 /** 生成式 SDK 把错误放在返回值里而不是抛出，这里统一收成上面两种错误。 */
@@ -114,7 +133,9 @@ function unwrapSdk<T>(operation: string, result: { data?: T; response?: Response
   throw errorForStatus(
     operation,
     response?.status ?? null,
-    response === undefined ? "没有得到 HTTP 响应" : `HTTP ${response.status}`,
+    response === undefined
+      ? t("client.no_response")
+      : t("client.http_status", { status: response.status }),
   );
 }
 
@@ -126,9 +147,12 @@ function cancellation(operation: string, signal: AbortSignal | undefined): Error
   if (signal === undefined || !signal.aborted) return null;
   const reason: unknown = signal.reason;
   if (reason instanceof Error && reason.name === "TimeoutError") {
-    return new HindsightUnavailableError(`${operation} 超时：${reason.message}`, { cause: reason });
+    return new HindsightUnavailableError(
+      t("client.timeout", { operation, message: reason.message }),
+      { cause: reason },
+    );
   }
-  return new HindsightRequestError(operation, null, "已取消");
+  return new HindsightRequestError(operation, null, t("client.cancelled"));
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -489,7 +513,11 @@ export class HindsightHttpClient {
       });
       if (response.response?.status === 404) return null;
       if (response.data === undefined) {
-        throw errorForStatus("getAttachment", response.response?.status ?? null, "附件响应没有数据载荷");
+        throw errorForStatus(
+          "getAttachment",
+          response.response?.status ?? null,
+          t("client.attachment_empty"),
+        );
       }
       const blob = response.data as unknown as Blob;
       const arrayBuffer = await blob.arrayBuffer();

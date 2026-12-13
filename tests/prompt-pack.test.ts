@@ -83,7 +83,7 @@ describe("judge 判据惰性读取", () => {
       action_family: { instructions: "题面", criteria: {} },
     } as unknown as Readonly<Record<JudgeQuestionId, JudgePrompt>>;
     const problems = judgePackProblems({ ...builtin, judge: brokenJudge });
-    expect(problems.some((problem) => problem.includes("action_family") && problem.includes("判据"))).toBe(true);
+    expect(problems.some((problem) => problem.includes("action_family") && problem.includes("criteria"))).toBe(true);
   });
 });
 

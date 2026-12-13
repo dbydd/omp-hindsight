@@ -20,6 +20,7 @@ import {
   type RetainSubmitter,
 } from "./client.ts";
 import { isObservationScopes, isRecord, isStringArray } from "./guards.ts";
+import { t } from "./i18n.ts";
 
 /** 一条条目最多提交几次（含首次）。超过即视为失败，移入 failed/。 */
 export const RETRY_MAX_ATTEMPTS = 5;
@@ -135,7 +136,7 @@ export class RetryQueue {
             ...entry,
             state: advance(claimed, "reject"),
             attempts,
-            lastError: entry.lastError ?? `超过 ${this.maxAttempts} 次提交仍未成功`,
+            lastError: entry.lastError ?? t("queue.max_attempts_exceeded", { max: this.maxAttempts }),
           });
           failed.push(entry.id);
           continue;
@@ -233,7 +234,7 @@ function advance(from: QueueState, event: string): QueueState {
     (candidate) => candidate.from === from && candidate.on === event,
   );
   if (transition === undefined) {
-    throw new Error(`队列状态机没有 ${from} --${event}--> 的迁移（见 QUEUE_TRANSITIONS）`);
+    throw new Error(t("queue.no_transition", { from, event }));
   }
   return transition.to;
 }
@@ -252,14 +253,18 @@ function describeError(error: unknown): string {
 }
 
 function parseEntry(raw: unknown): QueuedRetry {
-  if (!isRecord(raw)) throw new Error("队列条目不是对象");
+  if (!isRecord(raw)) throw new Error(t("queue.entry_not_object"));
   const { id, state, createdAt, attempts, bank, item, lastError } = raw;
-  if (typeof id !== "string" || id.length === 0) throw new Error("缺少 id");
-  if (typeof state !== "string" || !isQueueState(state)) throw new Error(`未登记的状态 ${String(state)}`);
-  if (typeof createdAt !== "string") throw new Error("缺少 createdAt");
-  if (typeof attempts !== "number" || !Number.isFinite(attempts)) throw new Error("缺少 attempts");
-  if (typeof bank !== "string" || bank.length === 0) throw new Error("缺少 bank");
-  if (!isRecord(item)) throw new Error("缺少 item");
+  if (typeof id !== "string" || id.length === 0) throw new Error(t("queue.missing_id"));
+  if (typeof state !== "string" || !isQueueState(state)) {
+    throw new Error(t("queue.unknown_state", { state: String(state) }));
+  }
+  if (typeof createdAt !== "string") throw new Error(t("queue.missing_created_at"));
+  if (typeof attempts !== "number" || !Number.isFinite(attempts)) {
+    throw new Error(t("queue.missing_attempts"));
+  }
+  if (typeof bank !== "string" || bank.length === 0) throw new Error(t("queue.missing_bank"));
+  if (!isRecord(item)) throw new Error(t("queue.missing_item"));
   return {
     id,
     state,
@@ -275,7 +280,7 @@ function parseEntry(raw: unknown): QueuedRetry {
 function parseRetainItem(raw: Record<string, unknown>): RetainItem {
   const content = raw.content;
   if (typeof content !== "string" && !Array.isArray(content)) {
-    throw new Error("item.content 必须是字符串或内容块数组");
+    throw new Error(t("queue.invalid_content"));
   }
   const observationScopes = raw.observationScopes;
   const updateMode = raw.updateMode;

@@ -536,7 +536,7 @@ describe("retain: 精确载荷与来源门禁", () => {
       MAIN,
     );
     expect(outcome.status).toBe("hint");
-    if (outcome.status === "hint") expect(outcome.hint.diagnosis).toContain("互斥");
+    if (outcome.status === "hint") expect(outcome.hint.diagnosis).toContain("mutually exclusive");
     expect(calls).toEqual([]);
   });
 
@@ -889,7 +889,7 @@ describe("自然语言直连：规范命令、读门牌与召回", () => {
     const plan = hintPlan(
       planToolInput(legacy({ intent: "先查一下索引迁移，然后把结论保存进团队库" }), "direct", policyOf(TWO_WRITABLE)),
     );
-    expect(plan.hint.diagnosis).toContain("拆成独立调用");
+    expect(plan.hint.diagnosis).toContain("split it into separate calls");
   });
 
   test("direct: 非 Hindsight 的改写请求不会被当成召回", () => {
@@ -1022,7 +1022,7 @@ describe("适配层动作：dispatch 端口接管 read 与 meta", () => {
     const { client } = makeClient();
     await expect(
       executeToolInput(explicit({ action: "meta.status" }), TWO_WRITABLE, client, undefined, MAIN),
-    ).rejects.toThrow(/适配层派发/);
+    ).rejects.toThrow(/dispatched by the adapter layer/);
   });
 
   test("只读子代理读 main 专属门牌被拒绝", () => {
@@ -1122,7 +1122,7 @@ describe("policy_changed 与部分成功", () => {
     expect(outcome.actions.map((action) => action.action)).toEqual(["recall"]);
     expect(outcome.failures).toHaveLength(1);
     expect(outcome.failures[0]?.index).toBe(2);
-    expect(outcome.failures[0]?.label).toContain("第 2 步");
+    expect(outcome.failures[0]?.label).toContain("step 2");
     expect(methodsOf(calls)).toEqual(["recall"]);
   });
 
@@ -1214,7 +1214,7 @@ describe("显式动作的命名槽位不会丢", () => {
     const plan = hintPlan(
       planToolInput(explicit({ action: "not.a.real.action", intent: "查一下历史结论" }), "direct", policyOf(TWO_WRITABLE)),
     );
-    expect(plan.hint.diagnosis).toContain("未知的 action");
+    expect(plan.hint.diagnosis).toContain("Unknown action");
   });
 
   test("read 的 target 缺失是明确提示", () => {

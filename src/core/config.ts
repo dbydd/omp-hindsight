@@ -11,10 +11,12 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { CONFIG_KEYS, type ConfigKeySpec, type PassiveTrigger } from "../../ssot/spec.ts";
 import { isObservationScopes, isRecord, isStringArray } from "./guards.ts";
+import { t, withLocale } from "./i18n.ts";
 import type {
   BankConfig,
   ConfigProblem,
   HindsightConfig,
+  Locale,
   ObservationScopes,
   PathMappingConfig,
 } from "./types.ts";
@@ -41,7 +43,7 @@ export async function readFirstConfigCandidate(paths: readonly string[]): Promis
     }
     try {
       const data = JSONC.parse(text) as unknown;
-      if (!isRecord(data)) return { status: "invalid", path, message: "配置根必须是对象" };
+      if (!isRecord(data)) return { status: "invalid", path, message: t("config.root_must_be_object") };
       return { status: "ok", path, data };
     } catch (error) {
       return { status: "invalid", path, message: error instanceof Error ? error.message : String(error) };
@@ -148,7 +150,7 @@ function resolveObject(
     if (!nodes.has(name)) {
       problems.push({
         key: path(name),
-        message: "未登记的配置键：CONFIG_KEYS 里没有这一项，是拼写错误或已废弃的字段",
+        message: t("config.unknown_key"),
       });
     }
   }
@@ -162,7 +164,7 @@ function resolveObject(
         continue;
       }
       if (!isRecord(raw)) {
-        problems.push({ key, message: "必须是对象" });
+        problems.push({ key, message: t("config.must_be_object") });
         continue;
       }
       resolved[name] = resolveObject(raw, node.children, key, problems);
@@ -183,24 +185,30 @@ interface LeafOutcome {
 }
 
 function validateLeaf(spec: ConfigKeySpec, raw: unknown): string | null {
-  if (!matchesType(spec.type, raw)) return `类型必须是 ${spec.type}`;
+  if (!matchesType(spec.type, raw)) return t("config.must_be_type", { type: spec.type });
   if (typeof raw === "string") {
-    if (spec.nonempty === true && raw.trim().length === 0) return "不能为空";
-    if (spec.pattern !== undefined && !new RegExp(spec.pattern).test(raw)) return `必须匹配 ${spec.pattern}`;
+    if (spec.nonempty === true && raw.trim().length === 0) return t("config.nonempty");
+    if (spec.pattern !== undefined && !new RegExp(spec.pattern).test(raw)) {
+      return t("config.must_match_pattern", { pattern: spec.pattern });
+    }
     const allowed = spec.values ?? enumValues(spec.constraint);
-    if (allowed !== null && allowed !== undefined && !allowed.includes(raw)) return `取值必须是 ${allowed.join(" | ")}`;
-    if (spec.excluded?.includes(raw) === true) return `不得取值 ${raw}`;
+    if (allowed !== null && allowed !== undefined && !allowed.includes(raw)) {
+      return t("config.must_be_one_of", { values: allowed.join(" | ") });
+    }
+    if (spec.excluded?.includes(raw) === true) return t("config.value_excluded", { value: raw });
   }
   if (typeof raw === "number") {
-    if (spec.integer === true && !Number.isInteger(raw)) return "必须是整数";
-    if (spec.min !== undefined && raw < spec.min) return `不得小于 ${spec.min}`;
-    if (spec.max !== undefined && raw > spec.max) return `不得大于 ${spec.max}`;
+    if (spec.integer === true && !Number.isInteger(raw)) return t("config.must_be_integer");
+    if (spec.min !== undefined && raw < spec.min) return t("config.min", { min: spec.min });
+    if (spec.max !== undefined && raw > spec.max) return t("config.max", { max: spec.max });
   }
   const itemValues = spec.itemValues ?? (spec.type === "string[]" ? spec.values : undefined);
   if (Array.isArray(raw) && itemValues !== undefined) {
     const allowed = new Set(itemValues);
     const invalid = raw.find((item) => typeof item !== "string" || !allowed.has(item));
-    if (invalid !== undefined) return `数组成员必须是 ${itemValues.join(" | ")}`;
+    if (invalid !== undefined) {
+      return t("config.array_items_must_be_one_of", { values: itemValues.join(" | ") });
+    }
   }
   return null;
 }
@@ -213,7 +221,7 @@ function resolveLeaf(
 ): LeafOutcome {
   if (raw === undefined || raw === null) {
     if (spec.default !== undefined) return { present: true, value: cloneDefault(spec.default) };
-    if (spec.required === true) problems.push({ key, message: "缺少必填配置" });
+    if (spec.required === true) problems.push({ key, message: t("config.required_missing") });
     return { present: false };
   }
   const invalid = validateLeaf(spec, raw);
@@ -255,11 +263,11 @@ function resolveBanks(
   problems: ConfigProblem[],
 ): BankConfig[] {
   if (!Array.isArray(raw)) {
-    problems.push({ key: "banks", message: "必须是 bank 配置对象的数组" });
+    problems.push({ key: "banks", message: t("config.banks_must_be_array") });
     return [];
   }
   if (raw.length === 0) {
-    problems.push({ key: "banks", message: "至少配置一个 bank：资源树与 judge 选项都从它派生" });
+    problems.push({ key: "banks", message: t("config.banks_empty") });
     return [];
   }
 
@@ -269,7 +277,7 @@ function resolveBanks(
   raw.forEach((entry, index) => {
     const label = `banks[${index}]`;
     if (!isRecord(entry)) {
-      problems.push({ key: label, message: "必须是对象" });
+      problems.push({ key: label, message: t("config.must_be_object") });
       return;
     }
     const problemStart = problems.length;
@@ -278,10 +286,10 @@ function resolveBanks(
     // Tombstones need only a valid shape and identity; they have no active bank payload.
     if (entry.enabled === false) {
       for (let index = problems.length - 1; index >= problemStart; index -= 1) {
-        if (problems[index]?.message === "缺少必填配置") problems.splice(index, 1);
+        if (problems[index]?.message === t("config.required_missing")) problems.splice(index, 1);
       }
       if (typeof entry.id !== "string" || entry.id.trim().length === 0) {
-        problems.push({ key: `${label}.id`, message: "禁用 bank 时必须提供非空 id" });
+        problems.push({ key: `${label}.id`, message: t("config.disabled_bank_needs_id") });
       }
       return;
     }
@@ -292,7 +300,7 @@ function resolveBanks(
 
     const id = resolved.id;
     if (typeof id === "string") {
-      if (seen.has(id)) problems.push({ key: `${label}.id`, message: `bank 短名 ${id} 重复` });
+      if (seen.has(id)) problems.push({ key: `${label}.id`, message: t("config.bank_id_duplicate", { id }) });
       seen.add(id);
     }
 
@@ -303,7 +311,7 @@ function resolveBanks(
       if (bankId === null) {
         problems.push({
           key: `${label}.bankId`,
-          message: `含 ${ROLE_PLACEHOLDER} 但没有可用的角色名：显式传入 role，或配置 defaultRole`,
+          message: t("config.role_placeholder_unresolved", { placeholder: ROLE_PLACEHOLDER }),
         });
       }
     }
@@ -315,7 +323,7 @@ function resolveBanks(
     if (scopes !== undefined && !isObservationScopes(scopes)) {
       problems.push({
         key: `${label}.retain.scopes`,
-        message: "必须是 observationScopes：scope 模式名，或非空的标签组列表（INV-10 不留空）",
+        message: t("config.invalid_observation_scopes"),
       });
     }
 
@@ -358,27 +366,27 @@ export function normalizeConfigLayer(raw: Record<string, unknown>): NormalizedLa
     const legacy = LEGACY_CADENCES.find((value) => value === raw.recallMode);
     if (legacy !== undefined) {
       delete normalized.recallMode;
-      warnings.push({ key: "recallMode", message: `旧值 ${legacy} 已迁移；规范 recallMode 不保存 cadence` });
+      warnings.push({ key: "recallMode", message: t("config.legacy_recall_mode", { value: legacy }) });
       if (!Object.hasOwn(raw, "passiveCadence")) normalized.passiveCadence = legacy === "every-n-turns" ? "every-n-turns" : "every-turn";
       if (!explicitTriggers) normalized.passiveTriggers = legacy === "explicit-only" ? [] : ["context"];
     }
   }
   if (!Object.hasOwn(raw, "passiveTriggers") && Object.hasOwn(raw, "recallTriggers")) {
-    if (!Array.isArray(raw.recallTriggers)) problems.push({ key: "recallTriggers", message: "必须是字符串数组" });
+    if (!Array.isArray(raw.recallTriggers)) problems.push({ key: "recallTriggers", message: t("config.must_be_string_array") });
     else {
       const mapped = new Set<PassiveTrigger>();
       for (const value of raw.recallTriggers) {
         if (value === "context" || value === "prompt") mapped.add("context");
         else if (value === "turn-end" || value === "interval") mapped.add("turn-end");
-        else warnings.push({ key: "recallTriggers", message: `未识别的旧触发点 ${String(value)} 已忽略` });
+        else warnings.push({ key: "recallTriggers", message: t("config.legacy_trigger_ignored", { value: String(value) }) });
       }
       normalized.passiveTriggers = [...mapped];
-      warnings.push({ key: "recallTriggers", message: "旧触发点已迁移为 passiveTriggers" });
+      warnings.push({ key: "recallTriggers", message: t("config.legacy_triggers_migrated") });
     }
   }
   for (const [key, spec] of Object.entries(CONFIG_KEYS)) {
     if (spec.deprecated === true && Object.hasOwn(raw, key)) {
-      warnings.push({ key, message: spec.migration ?? `配置键 ${key} 已废弃` });
+      warnings.push({ key, message: spec.migration ?? t("config.deprecated_key", { key }) });
     }
   }
   validateLayerObject(normalized, GLOBAL_NODES, "", problems);
@@ -387,13 +395,13 @@ export function normalizeConfigLayer(raw: Record<string, unknown>): NormalizedLa
 
 function validateLayerObject(input: Record<string, unknown>, nodes: ReadonlyMap<string, ConfigNode>, label: string, problems: ConfigProblem[]): void {
   const path = (name: string): string => label.length === 0 ? name : `${label}.${name}`;
-  for (const name of Object.keys(input)) if (!nodes.has(name)) problems.push({ key: path(name), message: "未登记的配置键：CONFIG_KEYS 里没有这一项，是拼写错误或已废弃的字段" });
+  for (const name of Object.keys(input)) if (!nodes.has(name)) problems.push({ key: path(name), message: t("config.unknown_key") });
   for (const [name, node] of nodes) {
     if (!Object.hasOwn(input, name)) continue;
     const raw = input[name];
     const key = path(name);
     if (node.children.size > 0) {
-      if (!isRecord(raw)) { problems.push({ key, message: "必须是对象" }); delete input[name]; }
+      if (!isRecord(raw)) { problems.push({ key, message: t("config.must_be_object") }); delete input[name]; }
       else validateLayerObject(raw, node.children, key, problems);
       continue;
     }
@@ -403,7 +411,7 @@ function validateLayerObject(input: Record<string, unknown>, nodes: ReadonlyMap<
   }
   if (Array.isArray(input.banks)) {
     input.banks.forEach((bank, index) => {
-      if (!isRecord(bank)) { problems.push({ key: `banks[${index}]`, message: "必须是对象" }); return; }
+      if (!isRecord(bank)) { problems.push({ key: `banks[${index}]`, message: t("config.must_be_object") }); return; }
       validateLayerObject(bank, BANK_NODES, `banks[${index}]`, problems);
     });
   }
@@ -412,6 +420,8 @@ function validateLayerObject(input: Record<string, unknown>, nodes: ReadonlyMap<
 export interface ParseConfigOptions {
   /** 当前会话的角色名，用于解析 `banks[].bankId` 的 `${ROLE}`。 */
   readonly role?: string | null;
+  /** 当前会话的显式语言；未给出时按 `locale` 配置与环境变量解析。 */
+  readonly locale?: Locale;
 }
 
 export type ConfigParseResult =
@@ -419,8 +429,16 @@ export type ConfigParseResult =
   | { readonly ok: false; readonly problems: readonly ConfigProblem[] };
 
 export function parseConfig(raw: unknown, options: ParseConfigOptions = {}): ConfigParseResult {
+  const activeLocale =
+    options.locale ??
+    (isRecord(raw) && (raw.locale === "en" || raw.locale === "zh") ? raw.locale : undefined);
+  if (activeLocale === undefined) return parseConfigInLocale(raw, options);
+  return withLocale(activeLocale, () => parseConfigInLocale(raw, options));
+}
+
+function parseConfigInLocale(raw: unknown, options: ParseConfigOptions): ConfigParseResult {
   if (!isRecord(raw)) {
-    return { ok: false, problems: [{ key: "", message: "配置根必须是对象" }] };
+    return { ok: false, problems: [{ key: "", message: t("config.root_must_be_object") }] };
   }
 
   const normalized = normalizeConfigLayer(raw);
@@ -499,6 +517,7 @@ export function parseConfig(raw: unknown, options: ParseConfigOptions = {}): Con
     decomposerRole: valueOf(global, "decomposerRole"),
     defaultRole,
     logLevel: valueOf(global, "logLevel"),
+    locale: valueOf(global, "locale"),
   };
   return { ok: true, config };
 }
@@ -555,5 +574,5 @@ export function readApiKey(
 
 /** 密钥派生值的唯一允许显示形式；不要把原值拼进任何字符串。 */
 export function maskSecret(secret: string | null): string {
-  return secret === null ? "<unset>" : "***";
+  return secret === null ? t("config.secret_unset") : "***";
 }

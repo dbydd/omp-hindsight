@@ -7,6 +7,7 @@
 
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { getOwner, onCleanup, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { resolveLocale, t, type Locale } from "../../core/i18n.ts";
 import { probeRuntime, runtimeFor } from "../runtime.ts";
 import { actionButton, el, span, textNode } from "./overlay-helpers.ts";
 import { openHindsightSheet, type SheetHost } from "./sheet.ts";
@@ -14,8 +15,20 @@ import { openHindsightSheet, type SheetHost } from "./sheet.ts";
 const WIDGET_KEY = "hindsight";
 const REFRESH_MS = 5_000;
 
+/** UI 语言：优先用当前会话运行时的配置，没有运行时则按环境变量检测。 */
+const uiLocale = (ctx?: ExtensionContext): Locale =>
+  resolveLocale(ctx ? runtimeFor(ctx)?.config.locale : undefined);
+
+const STATUS_LABEL_KEYS = {
+  Connected: "ui.status.connected",
+  Degraded: "ui.status.degraded",
+  Unconfigured: "ui.status.unconfigured",
+} as const;
+
+type StatusLabel = keyof typeof STATUS_LABEL_KEYS;
+
 interface StatusView {
-  readonly label: "Connected" | "Degraded" | "Unconfigured";
+  readonly label: StatusLabel;
   readonly tone: "success" | "warning";
   readonly banks: number;
   readonly names: string;
@@ -44,6 +57,7 @@ export class HindsightStatus {
   }
 
   #snapshot(): StatusView {
+    const locale = uiLocale(this.ctx);
     const runtime = runtimeFor(this.ctx);
     if (runtime === undefined) {
       return {
@@ -52,7 +66,7 @@ export class HindsightStatus {
         banks: 0,
         names: "—",
         pending: 0,
-        detail: "两份配置都不存在，或运行时尚未装配",
+        detail: t("ui.status.detail.unconfigured", undefined, locale),
         modes: "—",
         triggers: "—",
       };
@@ -64,9 +78,11 @@ export class HindsightStatus {
       banks: runtime.config.banks.length,
       names: runtime.config.banks.map((bank) => bank.id).join(", ") || "—",
       pending: this.#pending,
-      detail: status.healthy ? (status.version ?? "") : (status.error ?? "尚未探测"),
+      detail: status.healthy
+        ? (status.version ?? "")
+        : (status.error ?? t("ui.status.detail.notProbed", undefined, locale)),
       modes: `${runtime.config.routingMode} / ${runtime.config.recallMode} / ${runtime.config.passiveCadence}`,
-      triggers: runtime.config.passiveTriggers.join(", ") || "explicit-only",
+      triggers: runtime.config.passiveTriggers.join(", ") || t("ui.status.explicitOnly", undefined, locale),
     };
   }
 
@@ -127,28 +143,42 @@ export class HindsightStatus {
                 textNode(
                   () => {
                     const current = view();
-                    return [span("●", current.tone), span(" Hindsight", "strong"), span(`: ${current.label}`, current.tone)];
+                    const locale = uiLocale(this.ctx);
+                    return [
+                      span("●", current.tone),
+                      span(" Hindsight", "strong"),
+                      span(`: ${t(STATUS_LABEL_KEYS[current.label], undefined, locale)}`, current.tone),
+                    ];
                   },
                   { truncate: "end" },
                 ),
                 textNode(
                   () => {
                     const current = view();
-                    return [span(`Banks: ${current.banks}`, "muted"), span(` (${current.names})`, "dim")];
+                    const locale = uiLocale(this.ctx);
+                    return [
+                      span(t("ui.status.banks", { count: current.banks }, locale), "muted"),
+                      span(t("ui.status.bankNames", { names: current.names }, locale), "dim"),
+                    ];
                   },
                   { truncate: "end" },
                 ),
                 textNode(
                   () => {
                     const current = view();
-                    return [span(`Retain Queue: ${current.pending}`, current.pending > 0 ? "warning" : "muted")];
+                    const locale = uiLocale(this.ctx);
+                    return [span(t("ui.status.retainQueue", { count: current.pending }, locale), current.pending > 0 ? "warning" : "muted")];
                   },
                   { truncate: "end" },
                 ),
                 textNode(
                   () => {
                     const current = view();
-                    return [span(`Modes: ${current.modes}`, "muted"), span(` · Passive: ${current.triggers}`, "dim")];
+                    const locale = uiLocale(this.ctx);
+                    return [
+                      span(t("ui.status.modes", { modes: current.modes }, locale), "muted"),
+                      span(t("ui.status.passive", { triggers: current.triggers }, locale), "dim"),
+                    ];
                   },
                   { truncate: "end" },
                 ),
@@ -162,14 +192,22 @@ export class HindsightStatus {
               gap: "sm",
               align: "center",
               children: [
-                actionButton("⚙️ 设置", "hindsight.status.config", {
-                  title: "打开基础配置",
-                  onAction: () => this.handleAction("hindsight.status.config"),
-                }),
-                actionButton("📋 队列", "hindsight.status.queue", {
-                  title: "查看本地重试队列",
-                  onAction: () => this.handleAction("hindsight.status.queue"),
-                }),
+                actionButton(
+                  () => t("ui.status.settings", undefined, uiLocale(this.ctx)),
+                  "hindsight.status.config",
+                  {
+                    title: t("ui.status.settingsTitle", undefined, uiLocale(this.ctx)),
+                    onAction: () => this.handleAction("hindsight.status.config"),
+                  },
+                ),
+                actionButton(
+                  () => t("ui.status.queue", undefined, uiLocale(this.ctx)),
+                  "hindsight.status.queue",
+                  {
+                    title: t("ui.status.queueTitle", undefined, uiLocale(this.ctx)),
+                    onAction: () => this.handleAction("hindsight.status.queue"),
+                  },
+                ),
               ],
             },
             "actions",

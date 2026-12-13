@@ -31,6 +31,7 @@ import {
   type ToolPlanningPolicy,
 } from "../core/direct.ts";
 import { isRecord } from "../core/guards.ts";
+import { resolveLocale, t, withLocale } from "../core/i18n.ts";
 import type { ExecutionEnv, JudgePort } from "../core/judge.ts";
 import { executeToolInput, type ToolOutcome, type ToolPorts } from "../core/ops.ts";
 import { getBuiltinPromptPack, type PromptPack } from "../core/prompt-pack.ts";
@@ -109,10 +110,11 @@ const PARAMETERS = z
     refresh: z.boolean().optional().describe(describeParam("refresh")),
   })
   .strict()
-  .refine(
-    (value) => value.action !== undefined || (value.intent ?? "").trim().length > 0,
-    "provide an action or a nonblank intent",
-  );
+  .superRefine((value, ctx) => {
+    if (value.action === undefined && (value.intent ?? "").trim().length === 0) {
+      ctx.addIssue({ message: t("tool.provide_action") });
+    }
+  });
 
 const LEGACY_KEYS = new Set<string>(["intent", "content", "file", "target"]);
 
@@ -200,7 +202,9 @@ function toolDefinition(binding: ToolBinding) {
     label: "Hindsight",
     description: binding.description,
     parameters: PARAMETERS,
-    approval: (raw: unknown): "read" | "exec" => approveForBinding(binding, raw),
+    // 审批回调拿不到会话：用当前单例的语言，没有单例时按环境检测。
+    approval: (raw: unknown): "read" | "exec" =>
+      withLocale(getRuntime()?.locale ?? resolveLocale("auto"), () => approveForBinding(binding, raw)),
     strict: true,
     loadMode: "essential" as const,
     execute: async (
@@ -211,96 +215,97 @@ function toolDefinition(binding: ToolBinding) {
       ctx: ExtensionContext,
     ) => {
       const runtime = runtimeFor(ctx);
-      if (runtime === undefined) {
-        return reply(describeDiscovery(await loadConfig(ctx.cwd, ctx.agent.name), ctx.cwd), null);
-      }
-
-      const input = decodeHindsightInput(raw);
-      if (input === null) {
-        return reply(
-          "Invalid arguments: provide `action` with its slots, or a nonblank `intent` with only content/file/target.",
-          null,
-        );
-      }
-
-      const snapshot: ToolSnapshot = {
-        policy: planningPolicy(runtime.config, runtime.readOnly, runtime.generation),
-        mode: runtime.config.routingMode,
-      };
-      binding.snapshot = snapshot;
-
-      const approved = binding.approved;
-      binding.approved = undefined;
-      if (approved !== undefined && approved.key === inputKey(input) && approved.generation !== snapshot.policy.generation) {
-        const stale: ToolOutcome = {
-          status: "hint",
-          hint: hintFor(
-            "policy_changed",
-            `这次调用是在配置代际 ${approved.generation} 下通过审批的，当前代际是 ${snapshot.policy.generation}；旧审批不能复用到新策略上。`,
-            '{"action":"meta.status"}',
-          ),
-          completed: [],
-        };
-        recordOutcome(binding.pi, runtime, stale, ctx);
-        return reply(renderOutcome(stale), stale);
-      }
-
-      const plan = planToolInput(input, snapshot.mode, snapshot.policy);
-      const env: ExecutionEnv = { role: ctx.agent.name ?? null, isReadonly: ctx.agent.kind === "sub" };
-
-      // 只读子代理 + legacy 载荷：在装载任何 legacy 宿主能力之前就拒绝。
-      if (plan.kind === "legacy" && env.isReadonly && (plan.input.content !== undefined || plan.input.file !== undefined)) {
-        const guard = readonlyGuard();
-        recordOutcome(binding.pi, runtime, guard, ctx);
-        return reply(renderOutcome(guard), guard);
-      }
-
-      type MutablePorts = { -readonly [K in keyof ToolPorts]: ToolPorts[K] };
-      const ports: MutablePorts = {
-        nameLookup: createNameLookupPort(runtime.client),
-        queue: runtime.queue,
-        judgeOverrides: runtime.promptPack.judge,
-        policy: snapshot.policy,
-        routingMode: snapshot.mode,
-        plan,
-        dispatch: (direct: DirectToolPlan) => dispatchAdapter(direct, ctx),
-        ...(binding.recall === undefined
-          ? {}
-          : {
-              onRecall: (query: string, banks: readonly BankConfig[], explicitTarget: boolean) =>
-                dispatchRecall(binding.recall!, ctx, runtime, query, banks, explicitTarget, signal),
-            }),
-      };
-
-      let judgePort: JudgePort | undefined;
-      if (plan.kind === "legacy") {
-        const loaded = await loadLegacyPorts(binding.pi, ctx, runtime.config, runtime.promptPack);
-        if (loaded.kind === "hint") {
-          recordOutcome(binding.pi, runtime, loaded.outcome, ctx);
-          return reply(renderOutcome(loaded.outcome), loaded.outcome);
+      // 工具执行期间生成的所有 core/plugin 文案都跟随会话语言，而不是进程默认语言。
+      return withLocale(runtime?.locale ?? resolveLocale("auto"), async () => {
+        if (runtime === undefined) {
+          return reply(describeDiscovery(await loadConfig(ctx.cwd, ctx.agent.name), ctx.cwd), null);
         }
-        judgePort = loaded.judge;
-        ports.decompose = loaded.decompose;
-      }
 
-      let outcome: ToolOutcome;
-      try {
-        outcome = await executeToolInput(input, runtime.config, runtime.client, judgePort, env, ports);
-      } catch (error) {
-        // legacy 通道依赖宿主模型能力，任何未预料的失败都要收敛成可照抄的提示。
-        if (plan.kind !== "legacy") throw error;
-        outcome = {
-          status: "hint",
-          hint: hintFor(
-            "unresolved_intent",
-            `legacy 判定失败：${messageOf(error)}`,
-            '改用显式 action（例如 {"action":"recall","query":"<问题>"}），它不依赖 judge。',
-          ),
-          completed: [],
+        const input = decodeHindsightInput(raw);
+        if (input === null) return reply(t("tool.invalid_arguments"), null);
+
+        const snapshot: ToolSnapshot = {
+          policy: planningPolicy(runtime.config, runtime.readOnly, runtime.generation),
+          mode: runtime.config.routingMode,
         };
-      }
-      recordOutcome(binding.pi, runtime, outcome, ctx);
-      return reply(renderOutcome(outcome), outcome);
+        binding.snapshot = snapshot;
+
+        const approved = binding.approved;
+        binding.approved = undefined;
+        if (approved !== undefined && approved.key === inputKey(input) && approved.generation !== snapshot.policy.generation) {
+          const stale: ToolOutcome = {
+            status: "hint",
+            hint: hintFor(
+              "policy_changed",
+              t("tool.policy_changed", {
+                approved: approved.generation,
+                current: snapshot.policy.generation,
+              }),
+              '{"action":"meta.status"}',
+            ),
+            completed: [],
+          };
+          recordOutcome(binding.pi, runtime, stale, ctx);
+          return reply(renderOutcome(stale), stale);
+        }
+
+        const plan = planToolInput(input, snapshot.mode, snapshot.policy);
+        const env: ExecutionEnv = { role: ctx.agent.name ?? null, isReadonly: ctx.agent.kind === "sub" };
+
+        // 只读子代理 + legacy 载荷：在装载任何 legacy 宿主能力之前就拒绝。
+        if (plan.kind === "legacy" && env.isReadonly && (plan.input.content !== undefined || plan.input.file !== undefined)) {
+          const guard = readonlyGuard();
+          recordOutcome(binding.pi, runtime, guard, ctx);
+          return reply(renderOutcome(guard), guard);
+        }
+
+        type MutablePorts = { -readonly [K in keyof ToolPorts]: ToolPorts[K] };
+        const ports: MutablePorts = {
+          nameLookup: createNameLookupPort(runtime.client),
+          queue: runtime.queue,
+          judgeOverrides: runtime.promptPack.judge,
+          policy: snapshot.policy,
+          routingMode: snapshot.mode,
+          plan,
+          dispatch: (direct: DirectToolPlan) => dispatchAdapter(direct, ctx),
+          ...(binding.recall === undefined
+            ? {}
+            : {
+                onRecall: (query: string, banks: readonly BankConfig[], explicitTarget: boolean) =>
+                  dispatchRecall(binding.recall!, ctx, runtime, query, banks, explicitTarget, signal),
+              }),
+        };
+
+        let judgePort: JudgePort | undefined;
+        if (plan.kind === "legacy") {
+          const loaded = await loadLegacyPorts(binding.pi, ctx, runtime.config, runtime.promptPack);
+          if (loaded.kind === "hint") {
+            recordOutcome(binding.pi, runtime, loaded.outcome, ctx);
+            return reply(renderOutcome(loaded.outcome), loaded.outcome);
+          }
+          judgePort = loaded.judge;
+          ports.decompose = loaded.decompose;
+        }
+
+        let outcome: ToolOutcome;
+        try {
+          outcome = await executeToolInput(input, runtime.config, runtime.client, judgePort, env, ports);
+        } catch (error) {
+          // legacy 通道依赖宿主模型能力，任何未预料的失败都要收敛成可照抄的提示。
+          if (plan.kind !== "legacy") throw error;
+          outcome = {
+            status: "hint",
+            hint: hintFor(
+              "unresolved_intent",
+              t("tool.legacy_failed", { error: messageOf(error) }),
+              t("tool.legacy_use_action"),
+            ),
+            completed: [],
+          };
+        }
+        recordOutcome(binding.pi, runtime, outcome, ctx);
+        return reply(renderOutcome(outcome), outcome);
+      });
     },
   };
 }
@@ -361,8 +366,8 @@ async function loadLegacyPorts(
         status: "hint",
         hint: hintFor(
           "unresolved_intent",
-          `legacy 路由不可用：${messageOf(error)}`,
-          '改用显式 action（例如 {"action":"recall","query":"<问题>"}），它不依赖 judge。',
+          t("tool.legacy_unavailable", { error: messageOf(error) }),
+          t("tool.legacy_use_action"),
         ),
         completed: [],
       },
@@ -399,7 +404,7 @@ async function dispatchAdapter(plan: DirectToolPlan, ctx: ExtensionContext): Pro
   if (address === undefined) {
     return {
       status: "hint",
-      hint: hintFor("unresolved_intent", `动作 ${plan.action} 没有适配层派发目标。`),
+      hint: hintFor("unresolved_intent", t("tool.dispatch.no_target", { action: plan.action })),
     };
   }
 
@@ -417,7 +422,11 @@ async function dispatchAdapter(plan: DirectToolPlan, ctx: ExtensionContext): Pro
   } catch (error) {
     return {
       status: "hint",
-      hint: hintFor("not_found", `读取 ${address} 失败：${messageOf(error)}`, `read ${address}`),
+      hint: hintFor(
+        "not_found",
+        t("tool.dispatch.read_failed", { address, error: messageOf(error) }),
+        `read ${address}`,
+      ),
     };
   }
 }
@@ -428,33 +437,33 @@ function helpOutcome(): ActionOutcome {
 
 /** 用法指引只从 SSOT 生成，避免动作/字段说明各写一份。 */
 function renderUsageGuide(): string {
-  const actions = Object.entries(TOOL_ACTIONS).map(([id, spec]) => `- \`${id}\` — ${spec.summary}`);
-  const fields = Object.entries(TOOL_PARAMETERS).map(
-    ([name, spec]) => `- \`${name}\` (${spec.type}${spec.required ? ", required" : ""}) — ${spec.description}`,
+  const actions = Object.entries(TOOL_ACTIONS).map(([id, spec]) =>
+    t("tool.usage.action_line", { id, summary: spec.summary }),
+  );
+  const fields = Object.entries(TOOL_PARAMETERS).map(([name, spec]) =>
+    t("tool.usage.field_line", {
+      name,
+      type: spec.type,
+      required: spec.required ? t("tool.usage.required") : "",
+      description: spec.description,
+    }),
   );
   return [
-    "# Hindsight",
+    t("tool.usage.title"),
     "",
-    "One tool, typed actions. Supply `action` with its slots; `intent` is the optional natural-language",
-    "form (legacy parsing, `routingMode: hybrid|judge`). Known keys not applicable to the chosen action",
-    "are rejected instead of guessed.",
+    t("tool.usage.intro"),
     "",
-    "## Actions",
+    t("tool.usage.actions_heading"),
     ...actions,
     "",
-    "## Fields",
+    t("tool.usage.fields_heading"),
     ...fields,
     "",
-    "## Recall",
-    "Explicit `recall` forks a native omp subagent from the current conversation when `recallMode: subagent`; the receipt",
-    "carries `agent://<agentId>` and `proc://<jobId>`. Keep doing non-blocked work immediately; call `wait`",
-    "only if the memory answer blocks you. Steer anytime with",
-    '`write({path:"agent://<agentId>",content:"<follow-up>"})`; its native result returns the evidence.',
-    "`programmatic`/`judge` return inline facts and canonical links instead.",
+    t("tool.usage.recall_heading"),
+    t("tool.usage.recall_body"),
     "",
-    "## Explore",
-    "`read hindsight://` (banks), `read hindsight://<bank>` (routes), `read hindsight://plugin/config`,",
-    "`read hindsight://plugin/status.json`, `read hindsight://plugin/operations`.",
+    t("tool.usage.explore_heading"),
+    t("tool.usage.explore_body"),
   ].join("\n");
 }
 
@@ -542,12 +551,15 @@ function mapRecallDispatch(
 }
 
 function delegationText(dispatch: Extract<RecallDispatch, { kind: "agent" }>): string {
-  const job = dispatch.jobId === undefined ? "" : ` (job \`proc://${dispatch.jobId}\`)`;
+  const job = dispatch.jobId === undefined ? "" : t("tool.delegation.job", { jobId: dispatch.jobId });
   return [
-    `Recall subagent started from the current conversation: \`agent://${dispatch.agentId}\`${job} · request \`${dispatch.requestId}\`.`,
-    "It searches Hindsight read-only and returns evidence links as its native task result.",
-    "Keep doing non-blocked work immediately; call `wait` only if the memory answer blocks you.",
-    `Steer it anytime with \`write({path:"agent://${dispatch.agentId}",content:"<follow-up>"})\` instead of re-querying.`,
+    t("tool.delegation.started", {
+      agentId: dispatch.agentId,
+      job,
+      requestId: dispatch.requestId,
+    }),
+    t("tool.delegation.body"),
+    t("tool.delegation.steer", { agentId: dispatch.agentId }),
   ].join("\n");
 }
 
@@ -620,14 +632,14 @@ function diagnosticReceipt(
 function diagnosticText(dispatch: Extract<RecallDispatch, { kind: "skipped" | "error" }>): string {
   const repair =
     dispatch.code === "recall_disabled"
-      ? "Enable recall in config or use an explicit `reflect` action."
+      ? t("tool.diagnostic.repair_recall_disabled")
       : dispatch.code === "recursion_guard"
-        ? "Return evidence to the owning main session instead."
-        : "Inspect `hindsight://plugin/status.json` or retry with a narrower target.";
+        ? t("tool.diagnostic.repair_recursion_guard")
+        : t("tool.diagnostic.repair_generic");
   const lead =
     dispatch.kind === "skipped"
-      ? `Recall skipped (${dispatch.code}): ${dispatch.reason}.`
-      : `Recall failed (${dispatch.code}): ${dispatch.reason}.`;
+      ? t("tool.diagnostic.skipped", { code: dispatch.code, reason: dispatch.reason })
+      : t("tool.diagnostic.failed", { code: dispatch.code, reason: dispatch.reason });
   return `${lead} ${repair}`;
 }
 
@@ -822,33 +834,36 @@ function renderOutcome(outcome: ToolOutcome): string {
     const lines: string[] = [];
     lines.push(
       outcome.completed.length === 0
-        ? "No steps executed."
-        : `Completed ${outcome.completed.length} step(s) before stopping: ${outcome.completed
-            .map((action) => action.action)
-            .join(" → ")}`,
+        ? t("tool.render.no_steps")
+        : t("tool.render.completed_before_stop", {
+            count: outcome.completed.length,
+            steps: outcome.completed.map((action) => action.action).join(" → "),
+          }),
     );
-    lines.push(`Diagnostic: ${outcome.hint.diagnosis}`);
-    lines.push(`Suggested action: ${outcome.hint.suggestedAction}`);
+    lines.push(t("tool.render.diagnostic", { diagnosis: outcome.hint.diagnosis }));
+    lines.push(t("tool.render.suggested", { action: outcome.hint.suggestedAction }));
     return lines.join("\n");
   }
 
-  const lines = [`Completed ${outcome.actions.length} step(s).`];
+  const lines = [t("tool.render.completed", { count: outcome.actions.length })];
   for (const [index, action] of outcome.actions.entries()) {
-    const bank = action.bank.length === 0 ? "" : ` · bank \`${action.bank}\``;
+    const bank = action.bank.length === 0 ? "" : t("tool.render.bank", { bank: action.bank });
     lines.push(`${index + 1}. ${action.action}${bank}${receiptLine(action.receipt)}`);
     if (action.receipt !== null && action.receipt.kind === "recall") {
       for (const fact of action.receipt.facts) {
-        lines.push(`   - \`${fact.path}\` (${fact.type ?? "unknown"}) ${preview(fact.text)}`);
+        lines.push(`   - \`${fact.path}\` (${fact.type ?? t("tool.unknown")}) ${preview(fact.text)}`);
       }
     }
-    if (action.paths.length > 0) lines.push(`   Paths: ${action.paths.map((path) => `\`${path}\``).join(", ")}`);
+    if (action.paths.length > 0) {
+      lines.push(t("tool.render.paths", { paths: action.paths.map((path) => `\`${path}\``).join(", ") }));
+    }
     if (action.content !== null) lines.push("", action.content.trim(), "");
   }
   if (outcome.failures.length > 0) {
-    lines.push("", `Failed ${outcome.failures.length} step(s):`);
+    lines.push("", t("tool.render.failed_header", { count: outcome.failures.length }));
     for (const failure of outcome.failures) {
-      lines.push(`- ${failure.diagnosis}`);
-      lines.push(`  Suggested action: ${failure.suggestedAction}`);
+      lines.push(t("tool.render.failure", { diagnosis: failure.diagnosis }));
+      lines.push(t("tool.render.failure_suggested", { action: failure.suggestedAction }));
     }
   }
   return lines.join("\n");
@@ -859,22 +874,47 @@ function receiptLine(receipt: Receipt | null): string {
   switch (receipt.kind) {
     case "retain":
       return receipt.operationId.length === 0
-        ? `: submitted (${receipt.payloadKind})`
-        : `: submitted (${receipt.payloadKind}), operation \`${receipt.operationId}\``;
+        ? t("tool.receipt.retain_submitted", { kind: receipt.payloadKind })
+        : t("tool.receipt.retain_operation", {
+            kind: receipt.payloadKind,
+            operationId: receipt.operationId,
+          });
     case "recall": {
-      const reached = receipt.reached?.length ? ` · reached ${receipt.reached.join(", ")}` : "";
-      const failed = receipt.failed?.length ? ` · failed ${receipt.failed.join(", ")}` : "";
+      const reached = receipt.reached?.length
+        ? t("tool.receipt.recall_reached", { banks: receipt.reached.join(", ") })
+        : "";
+      const failed = receipt.failed?.length
+        ? t("tool.receipt.recall_failed", { banks: receipt.failed.join(", ") })
+        : "";
       const reason = receipt.reason === undefined ? "" : ` · ${receipt.reason}`;
-      return `: ${receipt.matchCount} match(es)${receipt.engine === undefined ? "" : ` via ${receipt.engine}`}${reached}${failed}${reason}`;
+      return t("tool.receipt.recall", {
+        count: receipt.matchCount,
+        engine: receipt.engine === undefined ? "" : t("tool.receipt.recall_engine", { engine: receipt.engine }),
+        reached,
+        failed,
+        reason,
+      });
     }
     case "knowledge_page":
-      return `: page \`${receipt.pagePath}\` (source query: ${receipt.sourceQuery})`;
+      return t("tool.receipt.knowledge_page", {
+        pagePath: receipt.pagePath,
+        sourceQuery: receipt.sourceQuery,
+      });
     case "delegated_recall": {
-      const job = receipt.jobId === undefined ? "" : `, proc://${receipt.jobId}`;
-      return `: ${receipt.disposition} agent://${receipt.agentId}${job} (request ${receipt.requestId})`;
+      const job = receipt.jobId === undefined ? "" : t("tool.receipt.delegated_job", { jobId: receipt.jobId });
+      return t("tool.receipt.delegated", {
+        disposition: receipt.disposition,
+        agentId: receipt.agentId,
+        job,
+        requestId: receipt.requestId,
+      });
     }
     default:
-      return `: ${receipt.kind} ${receipt.code} — ${receipt.reason}`;
+      return t("tool.receipt.other", {
+        kind: receipt.kind,
+        code: receipt.code,
+        reason: receipt.reason,
+      });
   }
 }
 
@@ -891,9 +931,8 @@ function readonlyGuard(): HintOutcome {
     status: "hint",
     hint: {
       scenario: "readonly_subagent_guard",
-      diagnosis:
-        "Write action blocked in readonly subagent environment: payload provided but subagents cannot mutate remote state.",
-      suggestedAction: "Pass conclusions back to main session to execute the write.",
+      diagnosis: t("tool.readonly_guard.diagnosis"),
+      suggestedAction: t("tool.readonly_guard.suggested"),
     },
     completed: [],
   };

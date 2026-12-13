@@ -66,6 +66,7 @@ Normalize each layer independently, canonical key wins within a layer, project n
 | `retryQueueMaxAttempts` | global | number | 可选 | 5 | 离线重试上限，超限移入 failed | retry-queue | — | — |
 | `defaultRole` | global | string | 可选 | — | — | bank-template | — | — |
 | `logLevel` | global | string | 可选 | info | debug \| info \| warn \| error | diagnostics | — | — |
+| `locale` | global | string | 可选 | auto | UI 与运行时提示语言（auto 按 OMP_HINDSIGHT_LOCALE / LC_ALL / LC_MESSAGES / LANG 自动检测，默认英文）<br>auto \| en \| zh | i18n | — | — |
 
 ## 旧版兼容配置
 

@@ -16,6 +16,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { JUDGE_QUESTIONS, type JudgeQuestionId } from "../../ssot/spec.ts";
+import { t } from "./i18n.ts";
 
 export interface JudgePrompt {
   readonly instructions: string;
@@ -144,12 +145,14 @@ function loadJudgeQuestion(dirs: readonly string[], questionId: JudgeQuestionId)
   }
 
   if (instructions === null) {
-    throw new Error(`提示词包缺少 judge/${questionId}.md 的 Instructions`);
+    throw new Error(t("pack.missing_instructions", { question: questionId }));
   }
   if (spec !== undefined && Array.isArray(spec.optionsFrom)) {
     const missing = spec.optionsFrom.filter((option) => criteria[option] === undefined);
     if (missing.length > 0) {
-      throw new Error(`提示词包 judge/${questionId}.md 缺少判据 ${missing.join(", ")}`);
+      throw new Error(
+        t("pack.missing_criteria", { question: questionId, options: missing.join(", ") }),
+      );
     }
   }
   return { instructions, criteria };
@@ -185,7 +188,7 @@ function lazyJudge(
 function layeredBlock(dirs: readonly string[], relative: string): string {
   let value: string | null = null;
   for (const dir of dirs) value = readBlock(dir, relative) ?? value;
-  if (value === null) throw new Error(`内置提示词包缺少 ${relative}`);
+  if (value === null) throw new Error(t("pack.missing_builtin_file", { file: relative }));
   return value;
 }
 
@@ -236,13 +239,13 @@ export function judgePackProblems(pack: PromptPack): readonly string[] {
       continue;
     }
     if (copy.instructions.trim().length === 0) {
-      problems.push(`judge/${questionId}.md 缺少 Instructions`);
+      problems.push(t("pack.judge_missing_instructions", { question: questionId }));
       continue;
     }
     if (!Array.isArray(spec.optionsFrom)) continue;
     for (const option of spec.optionsFrom) {
       if ((copy.criteria[option] ?? "").trim().length === 0) {
-        problems.push(`judge/${questionId}.md 缺少判据 ${option}`);
+        problems.push(t("pack.judge_missing_criteria", { question: questionId, option }));
       }
     }
   }

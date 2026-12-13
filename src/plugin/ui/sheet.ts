@@ -19,6 +19,7 @@ import {
   type UiNode,
 } from "@oh-my-pi/pi-tui";
 import { CONFIG_KEYS, type PassiveTrigger } from "../../../ssot/spec.ts";
+import { resolveLocale, t, type Locale, type LocaleSetting } from "../../core/i18n.ts";
 import { buildPath } from "../../core/paths.ts";
 import type { QueuedRetry, QueueRunReport, QueueSnapshot } from "../../core/queue.ts";
 import type { HindsightConfig } from "../../core/types.ts";
@@ -66,34 +67,23 @@ type TextFieldName = (typeof TEXT_FIELDS)[number];
 const EFFORTS = ["lo", "med", "hi"] as const;
 
 const BUDGETS = ["low", "mid", "high"] as const;
-const BUDGET_LABELS: Readonly<Record<(typeof BUDGETS)[number], string>> = {
-  low: "Low",
-  mid: "Medium",
-  high: "High",
-};
+const BUDGET_LABEL_KEYS = {
+  low: "ui.sheet.budget.low",
+  mid: "ui.sheet.budget.mid",
+  high: "ui.sheet.budget.high",
+} as const;
 
-const FIELD_SPECS: Readonly<Record<FieldName, { readonly label: string; readonly hint: string }>> = {
-  baseUrl: {
-    label: "Hindsight service URL (baseUrl)",
-    hint: "Root address of the local container or the cloud instance, e.g. http://127.0.0.1:8888",
-  },
-  apiKeyEnvVar: {
-    label: "API key environment variable (apiKeyEnvVar)",
-    hint: "The key is read only from this variable; plaintext never reaches the on-disk config",
-  },
-  recallModelRole: {
-    label: "Recall subagent model role (recallModelRole)",
-    hint: "omp modelRoles name (default memory, falls back to smol then the parent), an exact provider/model-id, or inherit",
-  },
-  recallEffort: {
-    label: "Recall subagent effort (recallEffort)",
-    hint: "Optional lo | med | hi; blank leaves the host's task effort settings in charge",
-  },
-  recallBudget: {
-    label: "Recall budget (recallBudget)",
-    hint: "low / mid / high: the retrieval budget tier handed to Hindsight",
-  },
-};
+const FIELD_SPEC_KEYS = {
+  baseUrl: { label: "ui.sheet.field.baseUrl.label", hint: "ui.sheet.field.baseUrl.hint" },
+  apiKeyEnvVar: { label: "ui.sheet.field.apiKeyEnvVar.label", hint: "ui.sheet.field.apiKeyEnvVar.hint" },
+  recallModelRole: { label: "ui.sheet.field.recallModelRole.label", hint: "ui.sheet.field.recallModelRole.hint" },
+  recallEffort: { label: "ui.sheet.field.recallEffort.label", hint: "ui.sheet.field.recallEffort.hint" },
+  recallBudget: { label: "ui.sheet.field.recallBudget.label", hint: "ui.sheet.field.recallBudget.hint" },
+} as const;
+
+/** UI 语言：优先用当前会话运行时的配置，没有运行时则按环境变量检测。 */
+const uiLocale = (ctx?: ExtensionContext): Locale =>
+  resolveLocale(ctx ? runtimeFor(ctx)?.config.locale : undefined);
 
 const defaultOf = (name: FieldName): string => String(CONFIG_KEYS[name]?.default ?? "");
 
@@ -134,7 +124,7 @@ export async function openHindsightSheet(
       { overlay: true },
     );
   } catch (error) {
-    ctx.ui.notify(`Failed to open the Hindsight console: ${describeError(error)}`, "error");
+    ctx.ui.notify(t("ui.sheet.openFailed", { error: describeError(error) }, uiLocale(ctx)), "error");
   } finally {
     sheetOpen = false;
   }
@@ -149,6 +139,7 @@ export class HindsightSheet {
   readonly node: UiNode<"overlay">;
 
   readonly #tab;
+  readonly #locale = signal<LocaleSetting>("auto");
   readonly #active = signal<TextFieldName>("baseUrl");
   readonly #fields;
   readonly #budget;
@@ -171,6 +162,7 @@ export class HindsightSheet {
   ) {
     const config = runtimeFor(this.ctx)?.config;
     this.#tab = signal<SheetTab>(tab);
+    this.#locale.set(config?.locale ?? "auto");
     this.#fields = signal<Record<TextFieldName, LineValue>>(initialTextFields(config));
     this.#budget = signal<string>(config?.recallBudget ?? defaultOf("recallBudget"));
     this.#routingMode.set(config?.routingMode ?? String(CONFIG_KEYS.routingMode?.default));
@@ -184,6 +176,11 @@ export class HindsightSheet {
 
   get activeTab(): SheetTab {
     return this.#tab.peek();
+  }
+
+  /** 当前预览语言：`auto` 跟随环境，`en`/`zh` 立刻改写整块 Sheet 的文案。 */
+  #uiLocale(): Locale {
+    return resolveLocale(this.#locale());
   }
 
   // ── 状态 ──────────────────────────────────────────────────
@@ -223,7 +220,10 @@ export class HindsightSheet {
       if (!this.#disposed) this.#queue.set(snapshot);
     } catch (error) {
       if (!this.#disposed) {
-        this.#notice.set({ text: `Failed to read the local retry queue: ${describeError(error)}`, tone: "error" });
+        this.#notice.set({
+          text: t("ui.sheet.queue.readFailed", { error: describeError(error) }, this.#uiLocale()),
+          tone: "error",
+        });
       }
     }
   }
@@ -248,24 +248,25 @@ export class HindsightSheet {
 
   async #save(): Promise<void> {
     if (this.#saving.peek()) return;
+    const locale = this.#uiLocale();
     const fields = this.#fields.peek();
     const baseUrl = fields.baseUrl.text.trim();
-    if (baseUrl.length === 0) return this.#fail("Service URL must not be empty: use http://host:port.");
+    if (baseUrl.length === 0) return this.#fail(t("ui.sheet.error.baseUrl", undefined, locale));
     const apiKeyEnvVar = fields.apiKeyEnvVar.text.trim();
     if (apiKeyEnvVar.length === 0) {
-      return this.#fail("API key environment variable must not be empty (name one even when the server checks no key).");
+      return this.#fail(t("ui.sheet.error.apiKeyEnvVar", undefined, locale));
     }
     const recallModelRole = fields.recallModelRole.text.trim();
     if (recallModelRole.length === 0) {
-      return this.#fail("Recall model role must not be empty: use a role name, provider/model-id, or inherit.");
+      return this.#fail(t("ui.sheet.error.recallModelRole", undefined, locale));
     }
     const recallEffort = fields.recallEffort.text.trim();
     if (recallEffort.length > 0 && !(EFFORTS as readonly string[]).includes(recallEffort)) {
-      return this.#fail("Recall effort must be lo, med, hi, or blank.");
+      return this.#fail(t("ui.sheet.error.recallEffort", undefined, locale));
     }
     const recallBudget = this.#budget.peek();
     if (!(BUDGETS as readonly string[]).includes(recallBudget)) {
-      return this.#fail("Recall budget must be low, mid or high.");
+      return this.#fail(t("ui.sheet.error.recallBudget", undefined, locale));
     }
 
     this.#saving.set(true);
@@ -282,19 +283,20 @@ export class HindsightSheet {
         passiveTriggers: this.#passiveTriggers(),
         passiveCadence: this.#passiveCadence(),
         retainNudge: this.#retainNudge(),
+        locale: this.#locale.peek(),
       });
       const runtime = await this.host.startRuntime(this.ctx);
       if (this.#disposed) return;
       this.#notice.set({
         text:
           runtime === undefined
-            ? "Configuration saved, but runtime not loaded: verify config validity and enabled flag."
-            : "Configuration saved; runtime rebuilt.",
+            ? t("ui.sheet.save.runtimeMissing", undefined, locale)
+            : t("ui.sheet.save.ok", undefined, locale),
         tone: runtime === undefined ? "warning" : "success",
       });
       await this.#loadQueue();
     } catch (error) {
-      if (!this.#disposed) this.#fail(`Save failed: ${describeError(error)}`);
+      if (!this.#disposed) this.#fail(t("ui.sheet.save.failed", { error: describeError(error) }, locale));
     } finally {
       if (!this.#disposed) this.#saving.set(false);
     }
@@ -302,6 +304,7 @@ export class HindsightSheet {
 
   async #drain(): Promise<void> {
     if (this.#draining.peek()) return;
+    const locale = this.#uiLocale();
     this.#draining.set(true);
     this.#notice.set(undefined);
     try {
@@ -310,13 +313,22 @@ export class HindsightSheet {
       this.#notice.set({
         text:
           report === null
-            ? "Runtime not loaded, so the queue was not resent: save the connection configuration first."
-            : `Resent ${report.sent.length}, still queued ${report.queued.length}, failed ${report.failed.length}, corrupt ${report.corrupt.length}.`,
+            ? t("ui.sheet.drain.noRuntime", undefined, locale)
+            : t(
+                "ui.sheet.drain.report",
+                {
+                  sent: report.sent.length,
+                  queued: report.queued.length,
+                  failed: report.failed.length,
+                  corrupt: report.corrupt.length,
+                },
+                locale,
+              ),
         tone: report === null || report.failed.length > 0 ? "warning" : "success",
       });
       await this.#loadQueue();
     } catch (error) {
-      if (!this.#disposed) this.#fail(`Resend failed: ${describeError(error)}`);
+      if (!this.#disposed) this.#fail(t("ui.sheet.drain.failed", { error: describeError(error) }, locale));
     } finally {
       if (!this.#disposed) this.#draining.set(false);
     }
@@ -370,6 +382,11 @@ export class HindsightSheet {
     }
     if (act === "hindsight.sheet.retain-nudge") {
       this.#retainNudge.set(!this.#retainNudge());
+      return;
+    }
+    if (act.startsWith("hindsight.sheet.locale.")) {
+      const value = act.slice("hindsight.sheet.locale.".length);
+      if (value === "auto" || value === "en" || value === "zh") this.#locale.set(value);
       return;
     }
     if (act.startsWith("hindsight.sheet.budget.")) {
@@ -433,23 +450,30 @@ export class HindsightSheet {
         gap: "md",
         role: `${SHEET_ROLE}.body`,
         children: [
-          segmentedTabs(
-            {
-              items: [
-                { id: "config", label: "Configuration" },
-                { id: "queue", label: "Retry Queue" },
-              ],
-              active: () => this.#tab(),
-              onSelect: (item) => this.selectTab(item === "queue" ? "queue" : "config"),
-            },
-            "tabs",
-          ),
-          () => (this.#tab() === "config" ? this.#buildConfig() : this.#buildQueue()),
+          () => {
+            const locale = this.#uiLocale();
+            return segmentedTabs(
+              {
+                items: [
+                  { id: "config", label: t("ui.sheet.tab.config", undefined, locale) },
+                  { id: "queue", label: t("ui.sheet.tab.queue", undefined, locale) },
+                ],
+                active: () => this.#tab(),
+                onSelect: (item) => this.selectTab(item === "queue" ? "queue" : "config"),
+              },
+              "tabs",
+            );
+          },
+          () => {
+            const tab = this.#tab();
+            this.#locale(); // 语言变化时整块内容随之重绘（实时预览）。
+            return tab === "config" ? this.#buildConfig() : this.#buildQueue();
+          },
           () => {
             const notice = this.#notice();
             return notice === undefined ? null : textNode([span(notice.text, notice.tone)], { wrap: "word" });
           },
-          textNode([span("Esc closes · Tab switches field · Ctrl+Enter saves", "dim")], { truncate: "end" }),
+          () => textNode([span(t("ui.sheet.footer", undefined, this.#uiLocale()), "dim")], { truncate: "end" }),
         ],
       },
       "body",
@@ -462,7 +486,7 @@ export class HindsightSheet {
         size: "md",
         modal: true,
         role: SHEET_ROLE,
-        head: "Hindsight Console & Configuration",
+        head: t("ui.sheet.title", undefined, this.#uiLocale()),
         onAction: (act) => this.handleAction(act),
         onKey: (key) => this.handleKey(key),
         onPaste: (paste) => this.handlePaste(paste),
@@ -473,10 +497,9 @@ export class HindsightSheet {
   }
 
   #buildConfig(): UiNode<"col"> {
+    const locale = this.#uiLocale();
     const children: JSXNode[] = [
-      textNode([span("Saving writes the project's .omp/omp-hindsight.json and rebuilds the runtime in place.", "muted")], {
-        wrap: "word",
-      }),
+      textNode([span(t("ui.sheet.configIntro", undefined, locale), "muted")], { wrap: "word" }),
     ];
     for (const name of FIELDS) {
       if (name === "recallBudget") {
@@ -486,17 +509,18 @@ export class HindsightSheet {
       children.push(() => (this.#active() === name ? this.#buildActiveField(name) : this.#buildFieldRow(name)));
     }
     children.push(this.#buildModes());
+    children.push(this.#buildLocale());
     children.push(this.#buildPaths());
     children.push(
       actionBar([
-        actionButton("Cancel", "hindsight.sheet.cancel", {
+        actionButton(t("ui.sheet.cancel", undefined, locale), "hindsight.sheet.cancel", {
           onAction: () => this.#close(),
         }),
         null,
-        actionButton("Save configuration", "hindsight.sheet.save", {
+        actionButton(t("ui.sheet.save", undefined, locale), "hindsight.sheet.save", {
           tone: "accent",
           busy: () => this.#saving(),
-          disabled: () => (this.#saving() ? "Saving" : undefined),
+          disabled: () => (this.#saving() ? t("ui.sheet.saving", undefined, locale) : undefined),
           onAction: () => void this.#save(),
         }),
       ]),
@@ -505,14 +529,15 @@ export class HindsightSheet {
   }
 
   #buildActiveField(name: TextFieldName): UiNode<"col"> {
-    const spec = FIELD_SPECS[name];
+    const locale = this.#uiLocale();
+    const spec = FIELD_SPEC_KEYS[name];
     return el(
       "col",
       {
         gap: "xs",
         role: "omp.form.field",
         children: [
-          textNode([span(spec.label, "strong")], { truncate: "end" }),
+          textNode([span(t(spec.label, undefined, locale), "strong")], { truncate: "end" }),
           el(
             "input",
             {
@@ -524,7 +549,7 @@ export class HindsightSheet {
             },
             `input.${name}`,
           ),
-          textNode([span(spec.hint, "dim")], { wrap: "word" }),
+          textNode([span(t(spec.hint, undefined, locale), "dim")], { wrap: "word" }),
         ],
       },
       `field.${name}`,
@@ -532,16 +557,18 @@ export class HindsightSheet {
   }
 
   #buildFieldRow(name: TextFieldName): UiNode<"row"> {
-    const spec = FIELD_SPECS[name];
+    const locale = this.#uiLocale();
+    const spec = FIELD_SPEC_KEYS[name];
+    const label = t(spec.label, undefined, locale);
     return el(
       "row",
       {
         role: "omp.btn",
         actions: { click: `hindsight.sheet.field.${name}` },
-        title: spec.label,
+        title: label,
         onAction: () => this.#active.set(name),
         children: textNode(
-          () => [span(spec.label, "strong"), span(`: ${this.#fields()[name].text || "(empty)"}`, "muted")],
+          () => [span(label, "strong"), span(`: ${this.#fields()[name].text || t("ui.sheet.empty", undefined, locale)}`, "muted")],
           { truncate: "end" },
         ),
       },
@@ -550,10 +577,12 @@ export class HindsightSheet {
   }
 
   #buildBudget(): UiNode<"col"> {
+    const locale = this.#uiLocale();
+    const spec = FIELD_SPEC_KEYS.recallBudget;
     const buttons = BUDGETS.map((value) =>
-      actionButton(BUDGET_LABELS[value], `hindsight.sheet.budget.${value}`, {
+      actionButton(t(BUDGET_LABEL_KEYS[value], undefined, locale), `hindsight.sheet.budget.${value}`, {
         tone: () => (this.#budget() === value ? "accent" : undefined),
-        title: FIELD_SPECS.recallBudget.hint,
+        title: t(spec.hint, undefined, locale),
         onAction: () => this.#budget.set(value),
       }),
     );
@@ -564,11 +593,11 @@ export class HindsightSheet {
         role: `${SHEET_ROLE}.budget`,
         children: [
           textNode(
-            () => [span(FIELD_SPECS.recallBudget.label, "strong"), span(`: ${this.#budget()}`, "muted")],
+            () => [span(t(spec.label, undefined, locale), "strong"), span(`: ${this.#budget()}`, "muted")],
             { truncate: "end" },
           ),
           el("row", { gap: "sm", align: "center", children: buttons }),
-          textNode([span(FIELD_SPECS.recallBudget.hint, "dim")], { wrap: "word" }),
+          textNode([span(t(spec.hint, undefined, locale), "dim")], { wrap: "word" }),
         ],
       },
       "budget",
@@ -576,6 +605,7 @@ export class HindsightSheet {
   }
 
   #buildModes(): UiNode<"col"> {
+    const locale = this.#uiLocale();
     const choices = (values: readonly string[], prefix: string, active: () => string) => values.map((value) =>
       actionButton(value, `${prefix}.${value}`, {
         tone: () => active() === value ? "accent" : undefined,
@@ -587,36 +617,75 @@ export class HindsightSheet {
       gap: "sm",
       role: `${SHEET_ROLE}.modes`,
       children: [
-        textNode([span("Active modes", "strong")], { truncate: "end" }),
-        el("row", { gap: "sm", children: [textNode([span("Routing: ", "muted")]), ...choices(["direct", "hybrid", "judge"], "hindsight.sheet.mode.routing", this.#routingMode)] }),
-        el("row", { gap: "sm", children: [textNode([span("Recall: ", "muted")]), ...choices(["subagent", "programmatic", "judge", "off"], "hindsight.sheet.mode.recall", this.#recallMode)] }),
-        el("row", { gap: "sm", children: [textNode([span("Passive: ", "muted")]), ...triggers.map((trigger) => actionButton(trigger, `hindsight.sheet.trigger.${trigger}`, {
+        textNode([span(t("ui.sheet.modes.title", undefined, locale), "strong")], { truncate: "end" }),
+        el("row", { gap: "sm", children: [textNode([span(t("ui.sheet.modes.routing", undefined, locale), "muted")]), ...choices(["direct", "hybrid", "judge"], "hindsight.sheet.mode.routing", this.#routingMode)] }),
+        el("row", { gap: "sm", children: [textNode([span(t("ui.sheet.modes.recall", undefined, locale), "muted")]), ...choices(["subagent", "programmatic", "judge", "off"], "hindsight.sheet.mode.recall", this.#recallMode)] }),
+        el("row", { gap: "sm", children: [textNode([span(t("ui.sheet.modes.passive", undefined, locale), "muted")]), ...triggers.map((trigger) => actionButton(trigger, `hindsight.sheet.trigger.${trigger}`, {
           tone: () => this.#passiveTriggers().includes(trigger) ? "accent" : undefined,
           onAction: () => this.handleAction(`hindsight.sheet.trigger.${trigger}`),
         }))] }),
-        el("row", { gap: "sm", children: [textNode([span("Cadence: ", "muted")]), ...choices(["every-turn", "every-n-turns"], "hindsight.sheet.mode.cadence", this.#passiveCadence)] }),
-        actionButton("Retain nudge", "hindsight.sheet.retain-nudge", {
+        el("row", { gap: "sm", children: [textNode([span(t("ui.sheet.modes.cadence", undefined, locale), "muted")]), ...choices(["every-turn", "every-n-turns"], "hindsight.sheet.mode.cadence", this.#passiveCadence)] }),
+        actionButton(t("ui.sheet.modes.retainNudge", undefined, locale), "hindsight.sheet.retain-nudge", {
           tone: () => this.#retainNudge() ? "accent" : undefined,
           onAction: () => this.handleAction("hindsight.sheet.retain-nudge"),
         }),
-        textNode([span("Empty passive set means explicit recall only. Saving atomically patches the project config.", "dim")], { wrap: "word" }),
+        textNode([span(t("ui.sheet.modes.hint", undefined, locale), "dim")], { wrap: "word" }),
       ],
     }, "modes");
   }
 
+  /** 语言选择：点击即改预览语言，保存时写回项目配置。 */
+  #buildLocale(): UiNode<"col"> {
+    const locale = this.#uiLocale();
+    const setting = this.#locale();
+    const options: ReadonlyArray<{ readonly value: LocaleSetting; readonly tip: "ui.sheet.locale.autoTip" | "ui.sheet.locale.enTip" | "ui.sheet.locale.zhTip" }> = [
+      { value: "auto", tip: "ui.sheet.locale.autoTip" },
+      { value: "en", tip: "ui.sheet.locale.enTip" },
+      { value: "zh", tip: "ui.sheet.locale.zhTip" },
+    ];
+    return el(
+      "col",
+      {
+        gap: "xs",
+        role: `${SHEET_ROLE}.locale`,
+        children: [
+          textNode([span(t("ui.sheet.locale.title", undefined, locale), "strong")], { truncate: "end" }),
+          el(
+            "row",
+            {
+              gap: "sm",
+              align: "center",
+              children: options.map((option) =>
+                actionButton(option.value, `hindsight.sheet.locale.${option.value}`, {
+                  tone: () => (setting === option.value ? "accent" : undefined),
+                  title: t(option.tip, undefined, locale),
+                  onAction: () => this.#locale.set(option.value),
+                }),
+              ),
+            },
+          ),
+          textNode([span(t("ui.sheet.locale.hint", undefined, locale), "dim")], { wrap: "word" }),
+        ],
+      },
+      "locale",
+    );
+  }
+
   /** 只读门牌：让用户知道这些配置与队列在资源树里对应哪几条路径。 */
   #buildPaths(): UiNode<"text"> {
+    const locale = this.#uiLocale();
     const runtime = runtimeFor(this.ctx);
     const paths = ["hindsight://"];
     if (runtime !== undefined) {
       for (const bank of runtime.config.banks) paths.push(`hindsight://${bank.id}/stats`);
     }
-    return textNode([span("Internal paths (read-only):", "muted"), span(` ${paths.join("  ")}`, "mono dim")], {
+    return textNode([span(t("ui.sheet.paths", undefined, locale), "muted"), span(` ${paths.join("  ")}`, "mono dim")], {
       wrap: "word",
     });
   }
 
   #buildQueue(): UiNode<"col"> {
+    const locale = this.#uiLocale();
     const runtime = runtimeFor(this.ctx);
     return el(
       "col",
@@ -630,26 +699,33 @@ export class HindsightSheet {
             children: [
               textNode(
                 [
-                  span("Local offline retry queue:", "muted"),
+                  span(t("ui.sheet.queue.heading", undefined, locale), "muted"),
                   span(` ${runtime?.queue.pendingPath ?? ".omp/retry-queue/pending"}`, "mono dim"),
                 ],
                 { truncate: "end", grow: 1 },
               ),
               actionButton(
-                () => (this.#draining() ? "Resending" : "Resend now"),
+                () =>
+                  this.#draining()
+                    ? t("ui.sheet.queue.resending", undefined, locale)
+                    : t("ui.sheet.queue.resend", undefined, locale),
                 "hindsight.sheet.drain",
                 {
                   icon: "refresh",
                   busy: () => this.#draining(),
                   disabled: () =>
-                    runtimeFor(this.ctx) === undefined ? "Runtime not loaded" : this.#draining() ? "Resending" : undefined,
+                    runtimeFor(this.ctx) === undefined
+                      ? t("ui.sheet.queue.runtimeMissing", undefined, locale)
+                      : this.#draining()
+                        ? t("ui.sheet.queue.resending", undefined, locale)
+                        : undefined,
                   onAction: () => void this.#drain(),
                 },
               ),
             ],
           }),
           () => this.#buildQueueBody(),
-          actionBar([null, actionButton("Close", "hindsight.sheet.cancel", { onAction: () => this.#close() })]),
+          actionBar([null, actionButton(t("ui.sheet.close", undefined, locale), "hindsight.sheet.cancel", { onAction: () => this.#close() })]),
         ],
       },
       "queue",
@@ -657,10 +733,11 @@ export class HindsightSheet {
   }
 
   #buildQueueBody(): JSXNode {
+    const locale = this.#uiLocale();
     const snapshot = this.#queue();
     if (snapshot === null) {
       return textNode(
-        [span("Runtime not loaded, so the local queue cannot be read: fill in and save the connection settings first.", "warning")],
+        [span(t("ui.sheet.queue.noRuntime", undefined, locale), "warning")],
         { wrap: "word" },
       );
     }
@@ -669,19 +746,19 @@ export class HindsightSheet {
         gap: "xs",
         role: `${SHEET_ROLE}.queue.empty`,
         children: [
-          textNode([span("Queue is empty", "strong")]),
-          textNode([span("Everything staged has been delivered to Hindsight asynchronously.", "muted")], { wrap: "word" }),
+          textNode([span(t("ui.sheet.queue.emptyTitle", undefined, locale), "strong")]),
+          textNode([span(t("ui.sheet.queue.emptyBody", undefined, locale), "muted")], { wrap: "word" }),
         ],
       });
     }
     const items: JSXNode[] = [];
     for (const entry of snapshot.pending) items.push(this.#buildQueueItem(entry, "pending"));
     if (snapshot.failed.length > 0) {
-      items.push(textNode([span("Failed (will not be retried automatically)", "warning strong")]));
+      items.push(textNode([span(t("ui.sheet.queue.failedHeader", undefined, locale), "warning strong")]));
       for (const entry of snapshot.failed) items.push(this.#buildQueueItem(entry, "failed"));
     }
     if (snapshot.corrupt.length > 0) {
-      items.push(textNode([span("Corrupt entries (left as-is under failed/)", "warning strong")]));
+      items.push(textNode([span(t("ui.sheet.queue.corruptHeader", undefined, locale), "warning strong")]));
       for (const name of snapshot.corrupt) {
         items.push(textNode([span(name, "mono")], { truncate: "middle" }));
       }
@@ -690,13 +767,14 @@ export class HindsightSheet {
   }
 
   #buildQueueItem(entry: QueuedRetry, section: "pending" | "failed"): UiNode<"col"> {
+    const locale = this.#uiLocale();
     const path = buildPath("queue/:id", { id: entry.id });
     const children: JSXNode[] = [
       textNode(
         [
-          span(`bank ${entry.bank}`, "muted mono"),
+          span(t("ui.sheet.queue.bank", { bank: entry.bank }, locale), "muted mono"),
           span(` · ${entry.state}`, "muted"),
-          span(` · ${entry.attempts} attempt(s)`, "muted"),
+          span(t("ui.sheet.queue.attempts", { count: entry.attempts }, locale), "muted"),
         ],
         { truncate: "end" },
       ),

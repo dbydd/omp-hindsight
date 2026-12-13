@@ -212,7 +212,7 @@ describe("plugin/url: internal URL 协议注册与解析", () => {
 
     // 1. 根路径
     const rootRes = await HINDSIGHT_PROTOCOL_HANDLER.resolve(parseInternalUrl("hindsight://"), mainCtx);
-    expect(rootRes.content).toContain("# Hindsight 资源树");
+    expect(rootRes.content).toContain("# Hindsight resource tree");
 
     // 2. 状态路径
     const statusRes = await HINDSIGHT_PROTOCOL_HANDLER.resolve(parseInternalUrl("hindsight://plugin/status.json"), mainCtx);
@@ -220,12 +220,12 @@ describe("plugin/url: internal URL 协议注册与解析", () => {
 
     // 3. 配置脱敏路径 (maskSecret)
     const configRes = await HINDSIGHT_PROTOCOL_HANDLER.resolve(parseInternalUrl("hindsight://plugin/config"), mainCtx);
-    expect(configRes.content).toContain("# 插件配置");
+    expect(configRes.content).toContain("# Plugin config");
     expect(configRes.content).toContain("HINDSIGHT_API_KEY");
 
     // 4. 子代理尝试访问 main 专属运维视图应当安全被拒
     const subRes = await HINDSIGHT_PROTOCOL_HANDLER.resolve(parseInternalUrl("hindsight://plugin/config"), subCtx);
-    expect(subRes.content).toContain("主会话专属视图");
+    expect(subRes.content).toContain("Main-session-only view");
   });
 
   test("enumerate 能展开虚拟资源树", async () => {
@@ -302,13 +302,13 @@ describe("plugin/url: internal URL 协议注册与解析", () => {
     // 3. resolve 访问该附件时，带上 sourcePath 指向物理缓存
     const attRes = await HINDSIGHT_PROTOCOL_HANDLER.resolve(parseInternalUrl("hindsight://vault/attachments/existing-att.png"), mainCtx);
     expect(attRes.sourcePath).toBe(attLoc!);
-    expect(attRes.content).toContain("# 附件：existing-att.png");
+    expect(attRes.content).toContain("# Attachment: existing-att.png");
 
     // 4. 不存在的附件返回 null 并输出友好引导
     const missingLoc = await HINDSIGHT_PROTOCOL_HANDLER.locate!(parseInternalUrl("hindsight://vault/attachments/missing-att.png"), mainCtx);
     expect(missingLoc).toBeNull();
     const missingRes = await HINDSIGHT_PROTOCOL_HANDLER.resolve(parseInternalUrl("hindsight://vault/attachments/missing-att.png"), mainCtx);
-    expect(missingRes.content).toContain("图像未入库");
+    expect(missingRes.content).toContain("Image not ingested");
 
     // 5. 访问 /attachments 列表：作为索引挂件返回附件清单，而不是返回限制性说教
     const clientOverride = runtime.client as unknown as Record<string, unknown>;
@@ -325,7 +325,7 @@ describe("plugin/url: internal URL 协议注册与解析", () => {
     const indexRes = await HINDSIGHT_PROTOCOL_HANDLER.resolve(parseInternalUrl("hindsight://vault/attachments"), mainCtx);
     expect(indexRes.content).toContain("# Attachments: vault");
     expect(indexRes.content).toContain("`hindsight://vault/attachments/existing-att.png` (fig1.png)");
-    expect(indexRes.content).toContain("所属文档：[`doc-1`]");
+    expect(indexRes.content).toContain("Document: [`doc-1`]");
   });
 });
 

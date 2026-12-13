@@ -186,6 +186,7 @@ This restores the old retrieval algorithm on the main session. It still does not
 | `recallEffort` | omitted | `lo`, `med`, `hi`; forwarded when the host enables `task.enableEffort`. |
 | `recallSearchHints` | `[]` | Optional retrieval guidance passed with the task brief. |
 | `recallFallback` | `programmatic` | Used only when the native task subagent is unavailable before launch; never a judge fallback. |
+| `locale` | `auto` | `auto`, `en`, `zh`. `auto` resolves `OMP_HINDSIGHT_LOCALE` → `LC_ALL` → `LC_MESSAGES` → `LANG`, then defaults to `en`; also switchable in `/hindsight`. |
 
 The complete, generated key list lives in [`docs/generated/config.md`](docs/generated/config.md).
 
@@ -282,7 +283,7 @@ This runs:
 
 - `tsc -p tsconfig.json`
 - `bun run ssot:verify`
-- all offline suites: config modes, direct routing, tool modes, recall host/service/triggers, URL search, decision paths, core foundation, rank, adapter layer and prompt packs.
+- all offline suites: config modes, direct routing, tool modes, recall host/service/triggers, URL search, decision paths, core foundation, rank, adapter layer, prompt packs and i18n.
 
 Explicit opt-ins:
 

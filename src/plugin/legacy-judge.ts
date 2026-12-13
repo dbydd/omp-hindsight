@@ -19,6 +19,7 @@ import { completeSimple, type JudgmentState, type Questions } from "@oh-my-pi/pi
 import type { DecomposedStep, DecomposerPort } from "../core/decomposer.ts";
 import { hintFor } from "../core/direct.ts";
 import { isRecord } from "../core/guards.ts";
+import { t } from "../core/i18n.ts";
 import type { JudgeAnswer, JudgePort } from "../core/judge.ts";
 import { matchPath } from "../core/paths.ts";
 import { judgePackProblems, type PromptPack } from "../core/prompt-pack.ts";
@@ -72,7 +73,7 @@ function portFrom(judge: ChainJudge): JudgePort {
       answers[id] = { choice: answer.choice, confidence: answer.confidence, probabilities: answer.probabilities };
     }
     const missing = Object.keys(questions).filter((id) => answers[id] === undefined);
-    if (missing.length > 0) throw new Error(`Judge did not answer: ${missing.join(", ")}`);
+    if (missing.length > 0) throw new Error(t("legacy.judge_no_answer", { ids: missing.join(", ") }));
     return answers;
   };
 }
@@ -87,15 +88,18 @@ export async function loadLegacyPorts(options: LegacyPortsOptions): Promise<Lega
     problems = judgePackProblems(options.pack);
   } catch (error) {
     return unavailable(
-      `legacy judge 提示词包不可读：${messageOf(error)}`,
-      '改用显式 action（例如 {"action":"recall","query":"<问题>"}），不依赖 judge 判据。',
+      t("legacy.pack_unreadable", { error: messageOf(error) }),
+      t("legacy.use_action"),
     );
   }
   if (problems.length > 0) {
-    const shown = problems.slice(0, 3).join("；");
+    const shown = problems.slice(0, 3).join(t("legacy.issue_separator"));
     return unavailable(
-      `legacy judge 提示词包不完整：${shown}${problems.length > 3 ? `（共 ${problems.length} 项）` : ""}`,
-      "补齐 packs/default/judge/*.md 或覆盖包后重试；显式 action 不受影响。",
+      t("legacy.pack_incomplete", {
+        issues: shown,
+        more: problems.length > 3 ? t("legacy.pack_more", { count: problems.length }) : "",
+      }),
+      t("legacy.pack_fix"),
     );
   }
 
@@ -104,8 +108,8 @@ export async function loadLegacyPorts(options: LegacyPortsOptions): Promise<Lega
     judge = await resolveLegacyJudge(options.ctx);
   } catch (error) {
     return unavailable(
-      `legacy judge 不可用：${messageOf(error)}`,
-      '改用显式 action（例如 {"action":"recall","query":"<问题>"}），或为 judge 角色配置可用模型。',
+      t("legacy.unavailable", { error: messageOf(error) }),
+      t("legacy.unavailable_fix"),
     );
   }
 
@@ -139,7 +143,7 @@ export function createLegacyDecomposerPort(
       const settings = (await Settings.current) ?? (await Settings.loadReadOnly({ cwd: ctx.cwd }));
       const role = config.decomposerRole;
       const model = resolveRoleChain(role, settings, roleCandidatePool(role, settings, ctx.modelRegistry))[0]?.model;
-      if (model === undefined) throw new Error(`模型角色 ${role} 没有可用候选`);
+      if (model === undefined) throw new Error(t("legacy.model_role_missing", { role }));
       const sessionId = ctx.sessionManager.getSessionId();
       const response = await completeSimple(
         model,
@@ -159,7 +163,15 @@ export function createLegacyDecomposerPort(
         },
       );
       if (response.stopReason === "error" || response.stopReason === "length") {
-        throw new Error(`解构模型没有给出完整输出（${response.stopReason}）${response.errorMessage ?? ""}`);
+        throw new Error(
+          t("legacy.decompose_incomplete", {
+            stopReason: response.stopReason,
+            detail:
+              response.errorMessage === undefined || response.errorMessage.length === 0
+                ? ""
+                : t("legacy.error_detail", { message: response.errorMessage }),
+          }),
+        );
       }
       const text = response.content
         .filter((block) => block.type === "text")

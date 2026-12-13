@@ -14,6 +14,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve, sep } from "node:path";
 import { PATH_PREFIX_ALIASES, PATH_ROUTES, type PathRoute } from "../../ssot/spec.ts";
+import { t } from "./i18n.ts";
 import type { InternalPath, PathMappingConfig } from "./types.ts";
 
 const SCHEME = "hindsight://";
@@ -190,7 +191,7 @@ function parseQuery(raw: string): Record<string, string> {
 export function buildPath(pattern: string, params: Readonly<Record<string, string>>): InternalPath {
   const route = PATH_ROUTES.find((candidate) => candidate.pattern === pattern);
   if (route === undefined) {
-    throw new Error(`未登记的资源树路由：${pattern}（路径必须来自 PATH_ROUTES）`);
+    throw new Error(t("paths.unregistered_route", { pattern }));
   }
   const segments = route.pattern
     .split("/")
@@ -199,7 +200,7 @@ export function buildPath(pattern: string, params: Readonly<Record<string, strin
       if (!segment.startsWith(":")) return segment;
       const name = segment.slice(1);
       const value = params[name];
-      if (value === undefined) throw new Error(`路由 ${pattern} 缺少参数 ${name}`);
+      if (value === undefined) throw new Error(t("paths.missing_param", { pattern, name }));
       return value.split("/").map(encodeURIComponent).join("/");
     });
   return `${SCHEME}${segments.join("/")}` as InternalPath;

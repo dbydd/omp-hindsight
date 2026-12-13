@@ -186,6 +186,7 @@ plugins:
 | `recallEffort` | 省略 | `lo`、`med`、`hi`；宿主开启 `task.enableEffort` 时透传。 |
 | `recallSearchHints` | `[]` | 随任务说明传给检索子代理的可选提示。 |
 | `recallFallback` | `programmatic` | 仅在原生 task 子代理**派发前**不可用时生效；绝不回落到 judge。 |
+| `locale` | `auto` | `auto`、`en`、`zh`。`auto` 依次读取 `OMP_HINDSIGHT_LOCALE` → `LC_ALL` → `LC_MESSAGES` → `LANG`，最终默认 `en`；也可在 `/hindsight` 中切换。 |
 
 完整生成清单见 [`docs/generated/config.md`](docs/generated/config.md)。
 
@@ -282,7 +283,7 @@ bun run verify
 
 - `tsc -p tsconfig.json`
 - `bun run ssot:verify`
-- 全部离线测试：配置模式、直接路由、工具模式、recall host/service/triggers、URL 检索、决策路径、core foundation、rank、适配层与提示词包。
+- 全部离线测试：配置模式、直接路由、工具模式、recall host/service/triggers、URL 检索、决策路径、core foundation、rank、适配层、提示词包与 i18n。
 
 显式 opt-in：
 

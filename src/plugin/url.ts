@@ -23,6 +23,7 @@ import { join, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { HindsightRequestError } from "../core/client.ts";
 import { maskSecret, readApiKey } from "../core/config.ts";
+import { resolveLocale, t, withLocale, type Locale, type MessageKey } from "../core/i18n.ts";
 import { backingMentalModelId } from "../core/ops.ts";
 import { buildPath, buildUrl, canonicalAliasPath, matchPath, type MatchedPath } from "../core/paths.ts";
 import {
@@ -67,9 +68,10 @@ const SCHEME = "hindsight";
 export const HINDSIGHT_PROTOCOL_HANDLER: ProtocolHandler = {
   scheme: SCHEME,
   spec: { backing: "file", selectors: "lines", immutable: false },
-  resolve: (url, context) => resolveHindsightUrl(url, context),
-  locate: (url, context) => locateHindsightUrl(url, context),
-  enumerate: (url, context) => enumerateHindsightUrl(url, context),
+  // 资源树渲染出的文案跟随调用方会话的语言；无运行时身份时按环境检测。
+  resolve: (url, context) => withLocale(localeForRead(context), () => resolveHindsightUrl(url, context)),
+  locate: (url, context) => withLocale(localeForRead(context), () => locateHindsightUrl(url, context)),
+  enumerate: (url, context) => withLocale(localeForRead(context), () => enumerateHindsightUrl(url, context)),
 };
 
 /**
@@ -80,6 +82,15 @@ export const HINDSIGHT_PROTOCOL_HANDLER: ProtocolHandler = {
 function runtimeForRead(context: ResolveContext | undefined): HindsightPluginRuntime | undefined {
   // 没有调用方上下文才退回单例；带 cwd/身份时必须走 runtimeFor 的唯一匹配/失败关闭。
   return context === undefined ? getRuntime() : runtimeFor(context);
+}
+
+function localeForRead(context: ResolveContext | undefined): Locale {
+  return runtimeForRead(context)?.locale ?? resolveLocale("auto");
+}
+
+/** bank 短名列表：格式化与分隔符由目录统一决定，视图不各自拼。 */
+function idList(banks: readonly BankConfig[]): string {
+  return banks.map((bank) => `\`${bank.id}\``).join(t("url.list_separator"));
 }
 
 const ATTACHMENT_MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
@@ -222,7 +233,7 @@ export function registerHindsightUrls(_pi?: ExtensionAPI): void {
  * 工具层与 URL 协议处理共用同一套视图，不维护第二份读路径。
  */
 export async function readHindsightResource(url: string, ctx: ResolveContext): Promise<InternalResource> {
-  return resolveHindsightUrl(parseInternalUrl(url), ctx);
+  return withLocale(localeForRead(ctx), () => resolveHindsightUrl(parseInternalUrl(url), ctx));
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -385,36 +396,35 @@ function isMainSession(runtime: HindsightPluginRuntime, context: ResolveContext 
 
 function mainOnlyText(path: string): string {
   return renderResourceError({
-    title: "主会话专属视图",
+    title: t("url.error.title_main_only"),
     path,
-    detail: "该视图只在装配 Hindsight 运行时的主会话里可读；当前调用没有携带主会话身份。",
-    nextSteps: [
-      "子代理可读的部分在 bank 命名空间下：`read hindsight://<bank>/`。",
-      "搜索用 `hindsight://<bank>/recall?query=<关键词>`。",
-    ],
+    detail: t("url.error.main_only_detail"),
+    nextSteps: [t("url.error.main_only_step_banks"), t("url.error.main_only_step_search")],
   });
 }
 
 function unknownPathText(relative: string, runtime: HindsightPluginRuntime): string {
-  const banks = runtime.config.banks.map((bank) => `\`${bank.id}\``).join("、");
   return renderResourceError({
-    title: "没有这条路径",
+    title: t("url.error.title_unknown_path"),
     path: `${SCHEME}://${relative}`,
-    detail: `资源树的根是 \`${SCHEME}://\`，会列出配置的 bank；已配置：${banks || "（无）"}。`,
+    detail: t("url.error.unknown_path_detail", {
+      scheme: SCHEME,
+      banks: idList(runtime.config.banks) || t("url.none"),
+    }),
     nextSteps: [
-      `读根目录：\`read ${SCHEME}://\``,
-      "召回：`read hindsight://<bank>/recall?query=<关键词>`",
-      "文档：`read hindsight://<bank>/documents?query=<关键词>`",
+      t("url.error.step_read_root"),
+      t("url.error.step_recall"),
+      t("url.error.step_documents"),
     ],
   });
 }
 
 function unroutedText(path: string): string {
   return renderResourceError({
-    title: "路由未接线",
+    title: t("url.error.title_unrouted"),
     path,
-    detail: "这条模式在 SSOT 里有登记，但适配层还没有分发器；属于实现缺口，不是数据缺口。",
-    nextSteps: ["用 `read hindsight://` 从根目录换一条可用入口。"],
+    detail: t("url.error.unrouted_detail"),
+    nextSteps: [t("url.error.unrouted_step")],
   });
 }
 
@@ -422,8 +432,8 @@ function gapText(request: ViewRequest, spec: GapSpec): string {
   return renderResourceGap({
     path: request.path,
     endpoint: spec.endpoint,
-    gap: "core 的 `HindsightHttpClient` 还没有封装这个端点，适配层不另建传输（契约 §一）。",
-    alternatives: [spec.alternative],
+    gap: t("url.error.gap_detail"),
+    alternatives: [t(spec.alternative)],
   });
 }
 
@@ -436,17 +446,16 @@ function bankOf(request: ViewRequest): BankConfig | undefined {
 }
 
 function unknownBank(request: ViewRequest): InternalResource {
-  const known = request.runtime.config.banks.map((bank) => `\`${bank.id}\``).join("、");
+  const known = idList(request.runtime.config.banks);
   return resource(
     request.url,
     renderResourceError({
-      title: "没有这个 bank",
+      title: t("url.error.title_unknown_bank"),
       path: request.path,
-      detail: `配置里的 bank 短名：${known || "（一个都没有：先在插件配置的 banks 里登记）"}。`,
-      nextSteps: [
-        "读根目录确认短名：`read hindsight://`",
-        "召回：`read hindsight://<bank>/recall?query=<关键词>`",
-      ],
+      detail: t("url.error.unknown_bank_detail", {
+        banks: known || t("url.error.no_banks_registered"),
+      }),
+      nextSteps: [t("url.error.step_confirm_shortname"), t("url.error.step_recall")],
     }),
     "text/markdown",
     false,
@@ -456,7 +465,12 @@ function unknownBank(request: ViewRequest): InternalResource {
 function notFound(request: ViewRequest, what: string, hint: string): InternalResource {
   return resource(
     request.url,
-    renderResourceError({ title: "不存在", path: request.path, detail: what, nextSteps: [hint] }),
+    renderResourceError({
+      title: t("url.error.title_not_found"),
+      path: request.path,
+      detail: what,
+      nextSteps: [hint],
+    }),
     "text/markdown",
     false,
   );
@@ -465,7 +479,12 @@ function notFound(request: ViewRequest, what: string, hint: string): InternalRes
 function invalidId(request: ViewRequest, detail: string, hint: string): InternalResource {
   return resource(
     request.url,
-    renderResourceError({ title: "标识符格式不对", path: request.path, detail, nextSteps: [hint] }),
+    renderResourceError({
+      title: t("url.error.title_bad_id"),
+      path: request.path,
+      detail,
+      nextSteps: [hint],
+    }),
     "text/markdown",
     false,
   );
@@ -480,15 +499,15 @@ async function leafFetch<T>(request: ViewRequest, fetcher: () => Promise<T>): Pr
       if (error.statusCode === 404) {
         return notFound(
           request,
-          `服务端未找到目标实体（404 Not Found）：${error.message}`,
-          `请检查标识符是否正确，或读相关列表目录核对有效 ID。`,
+          t("url.error.not_found_404", { message: error.message }),
+          t("url.error.not_found_hint"),
         );
       }
       if (error.statusCode === 400) {
         return invalidId(
           request,
-          `请求的标识符格式不合法（400 Bad Request）：${error.message}`,
-          `Hindsight 的多数实体使用标准 UUID 或合规的相对路径命名，请确认门牌中的 ID 片段无多余字符。`,
+          t("url.error.bad_request_400", { message: error.message }),
+          t("url.error.bad_request_hint"),
         );
       }
     }
@@ -586,46 +605,47 @@ const ROUTE_VIEWS: Readonly<Record<string, View>> = {
 
 interface GapSpec {
   readonly endpoint: string;
-  readonly alternative: string;
+  /** 延迟到渲染时再查目录：模块级常量求值早于任何会话语言。 */
+  readonly alternative: MessageKey;
 }
 
 /** core 客户端没有封装的端点：给出端点与可用替代，适配层不另建传输（契约 §一）。 */
 const GAP_VIEWS: Readonly<Record<string, GapSpec>> = {
   ":bank/observations/scopes": {
     endpoint: "GET /banks/:bank/observations/scopes",
-    alternative: "观察的作用域由 bank 配置决定，见 `hindsight://plugin/config` 的 `banks[].retain.scopes`。",
+    alternative: "url.gap.observations_scopes",
   },
   ":bank/entities": {
     endpoint: "GET /banks/:bank/entities",
-    alternative: "用 `hindsight://<bank>/facts?q=<主题>` 召回，结果行里带实体名。",
+    alternative: "url.gap.entities",
   },
   ":bank/entities/graph": {
     endpoint: "GET /banks/:bank/graph",
-    alternative: "暂无替代入口；需要图视图时先在 core 的 `HindsightHttpClient` 封装 `/graph`。",
+    alternative: "url.gap.entities_graph",
   },
   ":bank/tags": {
     endpoint: "GET /banks/:bank/tags",
-    alternative: "用 `hindsight://<bank>/observations?q=<主题>` 召回，结果行里带 fact 类型；标签集合见 `hindsight://plugin/config`。",
+    alternative: "url.gap.tags",
   },
   ":bank/directives": {
     endpoint: "GET /banks/:bank/directives",
-    alternative: "暂无替代入口；指令是 bank 级长期准则，改动要经 `hindsight` 工具的 judge 通道。",
+    alternative: "url.gap.directives",
   },
   ":bank/directives/:id": {
     endpoint: "GET /banks/:bank/directives/:id",
-    alternative: "暂无替代入口；先读目录视图看现有指令（目录视图同样待封装）。",
+    alternative: "url.gap.directive_id",
   },
   ":bank/llm-requests": {
     endpoint: "GET /banks/:bank/llm-requests",
-    alternative: "服务端侧调用日志，插件侧暂无替代入口。",
+    alternative: "url.gap.llm_requests",
   },
   ":bank/stats": {
     endpoint: "GET /banks/:bank/stats",
-    alternative: "bank 规模改用 `hindsight://<bank>/operations` 看入库任务，或 `hindsight://plugin/status.json` 看连通性。",
+    alternative: "url.gap.stats",
   },
   ":bank/mental-models/index": {
     endpoint: "GET /banks/:bank/mental-models",
-    alternative: "改用 `hindsight://<bank>/mental-models` 读模型列表；`index` 是历史公开地址，没有独立端点。",
+    alternative: "url.gap.mental_models_index",
   },
 };
 
@@ -633,55 +653,62 @@ async function rootView(request: ViewRequest): Promise<InternalResource> {
   const { runtime } = request;
   const status = runtime.status;
   const lines = [
-    "# Hindsight 资源树",
+    t("url.root.title"),
     "",
-    `- 状态：${status.healthy ? `healthy（${status.version ?? "版本未知"}）` : `degraded（${status.error ?? "未探测"}）`}`,
+    status.healthy
+      ? t("url.root.status_healthy", { version: status.version ?? t("url.root.version_unknown") })
+      : t("url.root.status_degraded", { error: status.error ?? t("url.root.not_probed") }),
   ];
   // 检索子代理的只读视图不暴露 baseUrl、配置文件与队列等运维面。
   if (!runtime.readOnly) {
     lines.push(
-      `- baseUrl：${runtime.config.baseUrl}`,
-      `- 配置来源：${runtime.loaded.map((path) => `\`${path}\``).join("、") || "（无）"}`,
+      t("url.root.base_url", { url: runtime.config.baseUrl }),
+      t("url.root.config_sources", {
+        paths: runtime.loaded.map((path) => `\`${path}\``).join(t("url.list_separator")) || t("url.none"),
+      }),
     );
   }
-  lines.push("", "## Bank", "");
+  lines.push("", t("url.root.banks_heading"), "");
   if (runtime.config.banks.length === 0) {
-    lines.push("_配置里没有 bank。_");
+    lines.push(t("url.root.no_banks"));
   }
   for (const bank of runtime.config.banks) {
-    const description = bank.description === null || bank.description.length === 0 ? "（未填写职责描述）" : bank.description;
+    const description =
+      bank.description === null || bank.description.length === 0
+        ? t("url.root.bank_description_missing")
+        : bank.description;
     lines.push(
       `- \`${bank.id}\` — ${description}`,
-      `  - 语义召回：\`${buildUrl(":bank/recall", { bank: bank.id }, { query: "<关键词>" })}\``,
-      `  - 文档：\`${buildUrl(":bank/documents", { bank: bank.id }, { query: "<关键词>" })}\``,
-      `  - 观测：\`${buildUrl(":bank/observations", { bank: bank.id }, { query: "<关键词>" })}\``,
-      `  - 知识库：\`${buildPath(":bank/knowledge-base", { bank: bank.id })}\``,
-      `  - 心智模型：\`${buildPath(":bank/mental-models", { bank: bank.id })}\``,
-      `  - 附件：\`${buildPath(":bank/attachments", { bank: bank.id })}\``,
+      t("url.root.bank_recall", {
+        url: buildUrl(":bank/recall", { bank: bank.id }, { query: t("url.query_placeholder") }),
+      }),
+      t("url.root.bank_documents", {
+        url: buildUrl(":bank/documents", { bank: bank.id }, { query: t("url.query_placeholder") }),
+      }),
+      t("url.root.bank_observations", {
+        url: buildUrl(":bank/observations", { bank: bank.id }, { query: t("url.query_placeholder") }),
+      }),
+      t("url.root.bank_knowledge_base", { path: buildPath(":bank/knowledge-base", { bank: bank.id }) }),
+      t("url.root.bank_mental_models", { path: buildPath(":bank/mental-models", { bank: bank.id }) }),
+      t("url.root.bank_attachments", { path: buildPath(":bank/attachments", { bank: bank.id }) }),
     );
     if (!runtime.readOnly) {
       lines.push(
-        `  - 异步任务：\`${buildPath(":bank/operations", { bank: bank.id })}\``,
-        `  - 统计（缺口页）：\`${buildPath(":bank/stats", { bank: bank.id })}\``,
+        t("url.root.bank_operations", { path: buildPath(":bank/operations", { bank: bank.id }) }),
+        t("url.root.bank_stats", { path: buildPath(":bank/stats", { bank: bank.id }) }),
       );
     }
   }
-  lines.push(
-    "",
-    "## 深搜",
-    "",
-    "- 先读 bank 根，再用 `recall?query=<关键词>` 拿到事实门牌；沿 fact → chunk → document 逐级核对。",
-    "- `grep` / `find` 可直接在 `hindsight://<bank>/` 上做有界枚举；超过 60 条时改用带查询的目录。",
-  );
+  lines.push("", t("url.root.deep_heading"), "", t("url.root.deep_line_1"), t("url.root.deep_line_2"));
   if (!runtime.readOnly) {
     lines.push(
       "",
-      "## 运维",
+      t("url.root.ops_heading"),
       "",
-      `- 重试队列：\`${buildPath("queue", {})}\``,
-      `- 插件操作记录：\`${buildPath("plugin/operations", {})}\``,
-      `- 插件配置：\`${buildPath("plugin/config", {})}\``,
-      `- 状态快照：\`${buildPath("plugin/status.json", {})}\``,
+      t("url.root.ops_queue", { path: buildPath("queue", {}) }),
+      t("url.root.ops_journal", { path: buildPath("plugin/operations", {}) }),
+      t("url.root.ops_config", { path: buildPath("plugin/config", {}) }),
+      t("url.root.ops_status", { path: buildPath("plugin/status.json", {}) }),
     );
   }
   return viewResource(request, lines.join("\n"));
@@ -698,39 +725,43 @@ async function bankRootView(request: ViewRequest): Promise<InternalResource> {
   if (bank === undefined) return unknownBank(request);
   const subResource = (pattern: string): string => buildPath(pattern, { bank: bank.id });
   const lines = [
-    `# Bank：${bank.id}`,
+    t("url.bank.title", { bank: bank.id }),
     "",
-    `- 访问级别：${bank.access}；retain：${bank.retain.mode}`,
-    `- 职责描述：${bank.description ?? "**未填写** —— 供主代理与检索子代理选库，请在 banks[].description 补一句"}`,
+    t("url.bank.access_line", { access: bank.access, mode: bank.retain.mode }),
+    t("url.bank.description_line", {
+      description: bank.description ?? t("url.bank.description_missing"),
+    }),
   ];
   if (!request.runtime.readOnly) {
-    lines.push(`- bankId：\`${bank.bankId}\``);
+    lines.push(t("url.bank.bank_id", { bankId: bank.bankId }));
   }
   lines.push(
     "",
-    "## 子资源",
+    t("url.bank.children_heading"),
     "",
-    `- 语义召回：\`${buildUrl(":bank/recall", { bank: bank.id }, { query: "<关键词>" })}\``,
-    `- 文档：\`${buildUrl(":bank/documents", { bank: bank.id }, { query: "<关键词>" })}\``,
-    `- 附件（图片与多媒体）：\`${subResource(":bank/attachments")}\``,
-    `- 知识库：\`${subResource(":bank/knowledge-base")}\``,
-    `- 心智模型：\`${subResource(":bank/mental-models")}\``,
-    `- 事实检索：\`${buildUrl(":bank/facts", { bank: bank.id }, { query: "<关键词>" })}\`（\`?q=\` 同义）`,
-    `- 观测：\`${buildUrl(":bank/observations", { bank: bank.id }, { query: "<关键词>" })}\``,
+    t("url.bank.link_recall", {
+      url: buildUrl(":bank/recall", { bank: bank.id }, { query: t("url.query_placeholder") }),
+    }),
+    t("url.bank.link_documents", {
+      url: buildUrl(":bank/documents", { bank: bank.id }, { query: t("url.query_placeholder") }),
+    }),
+    t("url.bank.link_attachments", { path: subResource(":bank/attachments") }),
+    t("url.bank.link_knowledge_base", { path: subResource(":bank/knowledge-base") }),
+    t("url.bank.link_mental_models", { path: subResource(":bank/mental-models") }),
+    t("url.bank.link_facts", {
+      url: buildUrl(":bank/facts", { bank: bank.id }, { query: t("url.query_placeholder") }),
+    }),
+    t("url.bank.link_observations", {
+      url: buildUrl(":bank/observations", { bank: bank.id }, { query: t("url.query_placeholder") }),
+    }),
   );
   if (!request.runtime.readOnly) {
     lines.push(
-      `- 异步任务：\`${subResource(":bank/operations")}\``,
-      `- 统计：\`${subResource(":bank/stats")}\``,
+      t("url.bank.link_operations", { path: subResource(":bank/operations") }),
+      t("url.bank.link_stats", { path: subResource(":bank/stats") }),
     );
   }
-  lines.push(
-    "",
-    "## 深搜",
-    "",
-    "- `?query=` 与 `?q=` 等价，原生 `read` 原样透传两种拼写。",
-    "- 无查询的召回目录只给引导，不倾倒全量事实；请始终带关键词。",
-  );
+  lines.push("", t("url.bank.deep_heading"), "", t("url.bank.deep_line_1"), t("url.bank.deep_line_2"));
   return viewResource(request, lines.join("\n"));
 }
 
@@ -761,8 +792,10 @@ async function documentLeaf(request: ViewRequest): Promise<InternalResource> {
   if (document === null) {
     return notFound(
       request,
-      `文档 \`${documentId}\` 不在 bank \`${bank.id}\` 里。`,
-      `先给足 id（文档 id 可以是带目录的相对路径），或用 \`${buildUrl(":bank/recall", { bank: bank.id }, { query: "<关键词>" })}\` 召回后从命中的分块找到文档。`,
+      t("url.document.not_found", { doc: documentId, bank: bank.id }),
+      t("url.document.not_found_hint", {
+        url: buildUrl(":bank/recall", { bank: bank.id }, { query: t("url.query_placeholder") }),
+      }),
     );
   }
   // pathMapping 已废弃（INV-14）：本地文件锚点不再渲染，文档叶只呈现库内信息。
@@ -835,7 +868,7 @@ async function chunkByIndex(request: ViewRequest): Promise<InternalResource> {
   const documentId = request.params.doc ?? "";
   const index = Number(request.params.n);
   if (!Number.isInteger(index)) {
-    return notFound(request, "分块序号必须是整数。", "形如 `…/documents/<id>/chunks/0`。");
+    return notFound(request, t("url.chunk.index_not_integer"), t("url.chunk.index_hint"));
   }
   const pageSize = 200;
   let offset = 0;
@@ -856,8 +889,10 @@ async function chunkByIndex(request: ViewRequest): Promise<InternalResource> {
   }
   return notFound(
     request,
-    `文档 \`${documentId}\` 没有序号 ${index} 的分块（已按页扫描）。`,
-    `读 \`${buildUrl(":bank/documents/:doc/chunks", { bank: bank.id, doc: documentId }, { limit: 100, offset: 0 })}\` 看实际序号。`,
+    t("url.chunk.not_found", { doc: documentId, index }),
+    t("url.chunk.not_found_hint", {
+      url: buildUrl(":bank/documents/:doc/chunks", { bank: bank.id, doc: documentId }, { limit: 100, offset: 0 }),
+    }),
   );
 }
 
@@ -873,8 +908,12 @@ async function chunkLeaf(request: ViewRequest): Promise<InternalResource> {
   if (chunk.bank_id !== bank.bankId) {
     return notFound(
       request,
-      `分块 \`${chunk.chunk_id}\` 属于另一个 bank（返回 \`${chunk.bank_id}\`，当前 \`${bank.bankId}\`）。`,
-      `用当前 bank 的召回找到本库分块门牌。`,
+      t("url.chunk.other_bank", {
+        chunk: chunk.chunk_id,
+        actual: chunk.bank_id,
+        expected: bank.bankId,
+      }),
+      t("url.chunk.other_bank_hint"),
     );
   }
   return viewResource(request, renderChunk({ bank: bank.id, chunk }));
@@ -883,19 +922,13 @@ async function chunkLeaf(request: ViewRequest): Promise<InternalResource> {
 async function factsIndex(request: ViewRequest): Promise<InternalResource> {
   const bank = bankOf(request);
   if (bank === undefined) return unknownBank(request);
-  return recallListing(request, bank, queryText(request), undefined, "`/memories/recall` 的相关度排序结果。");
+  return recallListing(request, bank, queryText(request), undefined, t("url.recall.note_facts"));
 }
 
 async function recallIndex(request: ViewRequest): Promise<InternalResource> {
   const bank = bankOf(request);
   if (bank === undefined) return unknownBank(request);
-  return recallListing(
-    request,
-    bank,
-    queryText(request),
-    undefined,
-    "`:bank/recall` 是 `:bank/facts` 的查询视图；与 `?q=` 共用同一套召回构建器。",
-  );
+  return recallListing(request, bank, queryText(request), undefined, t("url.recall.note_index"));
 }
 
 async function observationsIndex(request: ViewRequest): Promise<InternalResource> {
@@ -906,7 +939,7 @@ async function observationsIndex(request: ViewRequest): Promise<InternalResource
     bank,
     queryText(request),
     ["observation"],
-    "限定 `type=observation` 的召回结果。",
+    t("url.recall.note_observations"),
   );
 }
 
@@ -925,14 +958,15 @@ async function recallListing(
     return resource(
       request.url,
       renderResourceError({
-        title: "需要查询词",
+        title: t("url.recall.need_query_title"),
         path: request.path,
-        detail:
-          "这个目录按查询召回，不提供全量清单（`/memories/list` 尚未在 core 客户端封装）。",
+        detail: t("url.recall.need_query_detail"),
         nextSteps: [
-          `带关键词：\`read ${request.path}?query=<关键词>\`（旧拼写 \`?q=\` 也可）。`,
-          `文档浏览：\`read ${buildUrl(":bank/documents", { bank: bank.id }, { query: "<关键词>" })}\``,
-          "也可以用 `hindsight` 工具的 recall。",
+          t("url.recall.need_query_step_1", { path: request.path }),
+          t("url.recall.need_query_step_2", {
+            url: buildUrl(":bank/documents", { bank: bank.id }, { query: t("url.query_placeholder") }),
+          }),
+          t("url.recall.need_query_step_3"),
         ],
       }),
       "text/markdown",
@@ -1011,7 +1045,7 @@ async function factLeaf(request: ViewRequest): Promise<InternalResource> {
       bank,
       memoryId,
       undefined,
-      `按关键词 \`${memoryId}\` 召回的相关度排序结果。`,
+      t("url.fact.not_uuid_note", { query: memoryId }),
     );
   }
 
@@ -1023,8 +1057,10 @@ async function factLeaf(request: ViewRequest): Promise<InternalResource> {
   if (memory === null) {
     return notFound(
       request,
-      `事实 \`${memoryId}\` 不在 bank \`${bank.id}\` 里。`,
-      `用 \`${buildUrl(":bank/recall", { bank: bank.id }, { query: "<关键词>" })}\` 召回后从命中的门牌重试。`,
+      t("url.fact.not_found", { id: memoryId, bank: bank.id }),
+      t("url.fact.not_found_hint", {
+        url: buildUrl(":bank/recall", { bank: bank.id }, { query: t("url.query_placeholder") }),
+      }),
     );
   }
   return viewResource(request, renderMemory({ bank: bank.id, memory }));
@@ -1049,10 +1085,21 @@ async function knowledgeTreeView(request: ViewRequest): Promise<InternalResource
       const path = isPage
         ? buildPath(":bank/knowledge-base/pages/:id", { bank: bank.id, id: node.id })
         : buildPath(":bank/knowledge-base", { bank: bank.id });
-      const stale = node.is_stale === true ? "（待刷新）" : "";
-      const description = node.description === null || node.description === undefined ? "" : ` — ${preview(node.description, 100)}`;
-      rows.push(`${indent}- ${isPage ? "page" : "dir"} \`${node.id}\` ${node.name}${stale}${description}`);
-      if (isPage) rows.push(`${indent}  门牌：\`${path}\``);
+      const stale = node.is_stale === true ? t("url.kb.stale") : "";
+      const description =
+        node.description === null || node.description === undefined
+          ? ""
+          : t("url.kb.row_description", { text: preview(node.description, 100) });
+      rows.push(
+        t(isPage ? "url.kb.row_page" : "url.kb.row_dir", {
+          indent,
+          id: node.id,
+          name: node.name,
+          stale,
+          description,
+        }),
+      );
+      if (isPage) rows.push(t("url.kb.row_receipt", { indent, path }));
       if (node.children !== undefined) walk(node.children, depth + 1);
     }
   };
@@ -1061,13 +1108,15 @@ async function knowledgeTreeView(request: ViewRequest): Promise<InternalResource
   return viewResource(
     request,
     [
-      `# 知识库：${bank.id}`,
+      t("url.kb.title", { bank: bank.id }),
       "",
-      `- 页：${pages}，文件夹：${folders}`,
+      t("url.kb.counts", { pages, folders }),
       "",
-      ...(rows.length === 0 ? ["_知识库是空的：创建知识页用 \`hindsight\` 工具的 kb.page_create。_"] : rows),
+      ...(rows.length === 0 ? [t("url.kb.empty")] : rows),
       "",
-      `- 语义召回：\`${buildUrl(":bank/recall", { bank: bank.id }, { query: "<关键词>" })}\``,
+      t("url.kb.recall_link", {
+        url: buildUrl(":bank/recall", { bank: bank.id }, { query: t("url.query_placeholder") }),
+      }),
     ].join("\n"),
   );
 }
@@ -1113,22 +1162,20 @@ async function mentalModelIndex(request: ViewRequest): Promise<InternalResource>
   }
 
   const lines = [
-    `# 心智模型：${bank.id}`,
+    t("url.mm.title", { bank: bank.id }),
     "",
-    `- 列出：${normalModels.length} 个独立心智模型 / 总计 ${list.total} 个模型`,
+    t("url.mm.counts", { normal: normalModels.length, total: list.total }),
   ];
 
   if (pageBackingModels.length > 0) {
     if (!showKnowledgePages) {
-      lines.push(
-        `- 知识页后台模型：${pageBackingModels.length} 个已折叠（避免作为普通心智模型混淆；追加 \`?knowledge-pages=1\` 查看）`,
-      );
+      lines.push(t("url.mm.collapsed", { count: pageBackingModels.length }));
     }
   }
   lines.push("");
 
   if (normalModels.length === 0) {
-    lines.push("_没有独立心智模型：创建用 `hindsight` 工具的 mm.create。_");
+    lines.push(t("url.mm.empty"));
   } else {
     for (const model of normalModels) {
       renderModelEntry(lines, bank.id, model, pending.get(model.id) ?? null);
@@ -1136,27 +1183,49 @@ async function mentalModelIndex(request: ViewRequest): Promise<InternalResource>
   }
 
   if (showKnowledgePages && pageBackingModels.length > 0) {
-    lines.push("", "## 知识页后台模型（不作为独立心智模型使用）", "");
+    lines.push("", t("url.mm.page_models_heading"), "");
     for (const model of pageBackingModels) {
       renderModelEntry(lines, bank.id, model, pending.get(model.id) ?? null);
     }
   }
 
-  lines.push("", "## 翻页");
+  lines.push("", t("url.mm.paging_heading"));
   if (offset > 0) {
     lines.push(
-      `- [上一页](${buildUrl(":bank/mental-models", { bank: bank.id }, { limit, offset: Math.max(0, offset - limit), "knowledge-pages": showKnowledgePages ? 1 : undefined })})`,
+      t("url.mm.prev", {
+        url: buildUrl(
+          ":bank/mental-models",
+          { bank: bank.id },
+          {
+            limit,
+            offset: Math.max(0, offset - limit),
+            "knowledge-pages": showKnowledgePages ? 1 : undefined,
+          },
+        ),
+      }),
     );
   }
   if (offset + limit < list.total) {
     lines.push(
-      `- [下一页](${buildUrl(":bank/mental-models", { bank: bank.id }, { limit, offset: offset + limit, "knowledge-pages": showKnowledgePages ? 1 : undefined })})`,
+      t("url.mm.next", {
+        url: buildUrl(
+          ":bank/mental-models",
+          { bank: bank.id },
+          {
+            limit,
+            offset: offset + limit,
+            "knowledge-pages": showKnowledgePages ? 1 : undefined,
+          },
+        ),
+      }),
     );
   }
   lines.push(
     "",
-    `- 知识库：\`${buildPath(":bank/knowledge-base", { bank: bank.id })}\``,
-    `- 语义召回：\`${buildUrl(":bank/recall", { bank: bank.id }, { query: "<关键词>" })}\``,
+    t("url.mm.link_knowledge_base", { path: buildPath(":bank/knowledge-base", { bank: bank.id }) }),
+    t("url.mm.link_recall", {
+      url: buildUrl(":bank/recall", { bank: bank.id }, { query: t("url.query_placeholder") }),
+    }),
   );
   return viewResource(request, lines.join("\n"));
 }
@@ -1168,14 +1237,18 @@ function renderModelEntry(
   pendingOperationId: string | null,
 ): void {
   const path = buildPath(":bank/mental-models/:id", { bank: bankId, id: model.id });
-  const stale = model.is_stale === true ? "（待刷新）" : "";
+  const stale = model.is_stale === true ? t("url.mm.entry_stale") : "";
   const state = describeMentalModelState(model, pendingOperationId, true);
-  lines.push(`- \`${model.id}\` ${model.name}${stale}`, `  - 门牌：\`${path}\``, `  - 状态：${state}`);
+  lines.push(
+    `- \`${model.id}\` ${model.name}${stale}`,
+    t("url.mm.entry_receipt", { path }),
+    t("url.mm.entry_state", { state }),
+  );
   if (model.source_query !== null && model.source_query !== undefined) {
-    lines.push(`  - 取材问题：${preview(model.source_query, 160)}`);
+    lines.push(t("url.mm.entry_source_query", { query: preview(model.source_query, 160) }));
   }
   if (model.tags !== undefined && model.tags.length > 0) {
-    lines.push(`  - 标签：${model.tags.join("、")}`);
+    lines.push(t("url.mm.entry_tags", { tags: model.tags.join(t("url.list_separator")) }));
   }
 }
 
@@ -1206,30 +1279,49 @@ async function operationIndex(request: ViewRequest): Promise<InternalResource> {
     signal: request.context?.signal,
   });
   const lines = [
-    `# 异步操作：${bank.id}`,
+    t("url.op.title", { bank: bank.id }),
     "",
-    `- 列出：${list.operations.length} / ${list.total}（offset ${list.offset}，limit ${list.limit}）`,
+    t("url.op.counts", {
+      shown: list.operations.length,
+      total: list.total,
+      offset: list.offset,
+      limit: list.limit,
+    }),
     "",
   ];
-  if (list.operations.length === 0) lines.push("_没有入库任务。_");
+  if (list.operations.length === 0) lines.push(t("url.op.empty"));
   for (const entry of list.operations) {
     const path = buildPath(":bank/operations/:id", { bank: bank.id, id: entry.id });
-    const error = entry.error_message === null ? "" : ` — 错误：${preview(entry.error_message, 160)}`;
+    const error =
+      entry.error_message === null
+        ? ""
+        : t("url.op.entry_error", { message: preview(entry.error_message, 160) });
     lines.push(
-      `- \`${entry.id}\` · ${entry.operation_type} · ${entry.status} · ${entry.items_count} 项 · ${entry.created_at}${error}`,
-      `  - 门牌：\`${path}\``,
+      t("url.op.entry", {
+        id: entry.id,
+        type: entry.operation_type,
+        status: entry.status,
+        count: entry.items_count,
+        createdAt: entry.created_at,
+        error,
+      }),
+      t("url.op.entry_receipt", { path }),
     );
   }
   if (offset > 0 || offset + limit < list.total) {
-    lines.push("", "## 翻页");
+    lines.push("", t("url.op.paging_heading"));
     if (offset > 0) {
       lines.push(
-        `- [上一页](${buildUrl(":bank/operations", { bank: bank.id }, { limit, offset: Math.max(0, offset - limit) })})`,
+        t("url.op.prev", {
+          url: buildUrl(":bank/operations", { bank: bank.id }, { limit, offset: Math.max(0, offset - limit) }),
+        }),
       );
     }
     if (offset + limit < list.total) {
       lines.push(
-        `- [下一页](${buildUrl(":bank/operations", { bank: bank.id }, { limit, offset: offset + limit })})`,
+        t("url.op.next", {
+          url: buildUrl(":bank/operations", { bank: bank.id }, { limit, offset: offset + limit }),
+        }),
       );
     }
   }
@@ -1263,13 +1355,13 @@ async function attachmentLeaf(request: ViewRequest): Promise<InternalResource> {
     return {
       url: request.url.href,
       content: [
-        `# 附件：${id}`,
+        t("url.attachment.title", { id }),
         "",
-        `- Bank: \`${bank.id}\``,
-        `- 门牌：\`${request.path}\``,
-        `- 本地缓存：\`${cached.filePath}\``,
-        `- Media Type: \`${cached.mediaType}\``,
-        `- 提示：该附件已成功拉取原始二进制流，已通过 \`locate\` 提供给宿主 read 工具作为真实图像载荷。`,
+        t("url.attachment.bank", { bank: bank.id }),
+        t("url.attachment.receipt", { path: request.path }),
+        t("url.attachment.cache_path", { path: cached.filePath }),
+        t("url.attachment.media_type", { type: cached.mediaType }),
+        t("url.attachment.cached_note"),
         "",
       ].join("\n"),
       contentType: "text/markdown",
@@ -1282,17 +1374,17 @@ async function attachmentLeaf(request: ViewRequest): Promise<InternalResource> {
   return resource(
     request.url,
     [
-      `# 附件：${id}`,
+      t("url.attachment.title", { id }),
       "",
-      `- Bank: \`${bank.id}\``,
-      `- 门牌：\`${request.path}\``,
-      `- 服务端端点：\`GET /banks/:bank/attachments/:id\``,
+      t("url.attachment.bank", { bank: bank.id }),
+      t("url.attachment.receipt", { path: request.path }),
+      t("url.attachment.endpoint"),
       "",
-      `## 排查与引导`,
+      t("url.attachment.troubleshooting_heading"),
       "",
-      `1. **图像未入库**：如果文档原稿中的图片没有随文本一块 retain（例如原 Markdown 未包含标准图片引用语法 \`![alt](path)\`，或图片文件未单独上传），则该附件在服务端不存在。请使用 \`retain\` 重新提交包含相对图片引用的 Markdown 文档或对应图片文件。`,
-      `2. **图像已存在但问答为空**：若附件确实已入库但针对图像的问答（VLM/Vision reflect）返回空，请检查调用时的 intent 是否提供了具体的提问，或该 bank 是否配置了视觉多模态能力。`,
-      `3. **附件字节读取**：宿主 \`read\` 会经 \`locate\` 读取落盘的原始字节；若仍未落盘，请检查 bank 名、附件 id 与服务端连通性。`,
+      t("url.attachment.troubleshooting_1"),
+      t("url.attachment.troubleshooting_2"),
+      t("url.attachment.troubleshooting_3"),
     ].join("\n"),
     "text/markdown",
     false,
@@ -1318,10 +1410,10 @@ async function attachmentsIndexView(request: ViewRequest): Promise<InternalResou
   if (isResource(fetchedDocs)) return fetchedDocs;
 
   const lines: string[] = [
-    `# Attachments: ${bank.id}`,
+    t("url.attachments.title", { bank: bank.id }),
     "",
-    `- Bank: \`${bank.id}\``,
-    `- 路径：\`${request.path}\``,
+    t("url.attachments.bank", { bank: bank.id }),
+    t("url.attachments.path", { path: request.path }),
     "",
   ];
 
@@ -1367,9 +1459,9 @@ async function attachmentsIndexView(request: ViewRequest): Promise<InternalResou
   }
 
   if (attachments.length === 0) {
-    lines.push("_当前库内文档中未发现图片或多媒体附件。_");
+    lines.push(t("url.attachments.empty"));
   } else {
-    lines.push(`共发现 ${attachments.length} 个附件（扫描最近 ${fetchedDocs.items.length} 篇文档）：`, "");
+    lines.push(t("url.attachments.found", { count: attachments.length, docs: fetchedDocs.items.length }), "");
     for (const att of attachments) {
       const extension = attachmentExtension(att.mediaType);
       const leafPath = buildPath(":bank/attachments/:id", { bank: bank.id, id: `${att.id}${extension}` });
@@ -1378,25 +1470,24 @@ async function attachmentsIndexView(request: ViewRequest): Promise<InternalResou
       const kbSize = (att.byteSize / 1024).toFixed(1);
       lines.push(
         `- \`${leafPath}\`${nameLabel}`,
-        `  - 打开：[\`${att.id}\`](${leafPath})`,
-        `  - 所属文档：[\`${att.documentId}\`](${docPath})`,
-        `  - 属性：${att.mediaType} · ${kbSize} KB`,
+        t("url.attachments.open", { id: att.id, url: leafPath }),
+        t("url.attachments.document", { doc: att.documentId, url: docPath }),
+        t("url.attachments.properties", { mediaType: att.mediaType, size: kbSize }),
       );
     }
     if (truncated) {
-      lines.push(
-        "",
-        `_附件清单已截断到 ${attachmentLimit} 条；请缩小文档范围（\`?query=<关键词>\`）或直接读文档叶的附件表。_`,
-      );
+      lines.push("", t("url.attachments.truncated", { limit: attachmentLimit }));
     }
   }
 
   lines.push(
     "",
-    "## 深搜",
+    t("url.attachments.deep_heading"),
     "",
-    "- 附件字节由宿主 `read` 通过 `locate` 读取；图片/PDF 保持原生读取路径。",
-    `- 文档列表：\`${buildUrl(":bank/documents", { bank: bank.id }, { query: "<关键词>" })}\``,
+    t("url.attachments.deep_line_1"),
+    t("url.attachments.deep_line_2", {
+      url: buildUrl(":bank/documents", { bank: bank.id }, { query: t("url.query_placeholder") }),
+    }),
   );
 
   return viewResource(request, lines.join("\n"));
@@ -1412,19 +1503,39 @@ async function queueEntryView(request: ViewRequest): Promise<InternalResource> {
   const snapshot = await request.runtime.queue.inspect();
   const entry = [...snapshot.pending, ...snapshot.failed].find((candidate) => candidate.id === id);
   if (entry === undefined) {
-    return notFound(request, `队列里没有 \`${id}\`。`, `读 \`${buildPath("queue", {})}\` 看当前积压。`);
+    return notFound(
+      request,
+      t("url.queue.entry_not_found", { id }),
+      t("url.queue.entry_hint", { path: buildPath("queue", {}) }),
+    );
   }
   return viewResource(request, renderQueueEntry(entry));
 }
 
 async function journalView(request: ViewRequest): Promise<InternalResource> {
   const records = [...request.runtime.operations()].reverse();
-  const lines = ["# 插件操作记录", "", `- 保留最近 ${records.length} 条（工具调用视角）`, ""];
-  if (records.length === 0) lines.push("_还没有工具调用。_");
+  const lines = [
+    t("url.journal.title"),
+    "",
+    t("url.journal.retention", { count: records.length }),
+    "",
+  ];
+  if (records.length === 0) lines.push(t("url.journal.empty"));
   for (const record of records) {
     const path = buildPath("plugin/operations/:seq", { seq: String(record.seq) });
-    const detail = record.hint === null ? record.actions.join(" → ") : `hint ${record.hint}`;
-    lines.push(`- \`${record.seq}\` · ${record.at} · ${record.status} · ${detail || "无动作"}`, `  - 门牌：\`${path}\``);
+    const detail =
+      record.hint === null
+        ? record.actions.join(" → ")
+        : t("url.journal.hint", { hint: record.hint });
+    lines.push(
+      t("url.journal.entry", {
+        seq: record.seq,
+        at: record.at,
+        status: record.status,
+        detail: detail || t("url.journal.no_actions"),
+      }),
+      t("url.journal.entry_receipt", { path }),
+    );
   }
   return viewResource(request, lines.join("\n"));
 }
@@ -1433,19 +1544,25 @@ async function journalEntryView(request: ViewRequest): Promise<InternalResource>
   const seq = Number(request.params.seq);
   const record = Number.isInteger(seq) ? request.runtime.operation(seq) : undefined;
   if (record === undefined) {
-    return notFound(request, `没有序号 \`${request.params.seq}\` 的操作记录。`, `读 \`${buildPath("plugin/operations", {})}\` 看全部记录。`);
+    return notFound(
+      request,
+      t("url.journal.missing", { seq: request.params.seq ?? "" }),
+      t("url.journal.missing_hint", { path: buildPath("plugin/operations", {}) }),
+    );
   }
   return viewResource(
     request,
     [
-      `# 操作 ${record.seq}`,
+      t("url.journal.detail_title", { seq: record.seq }),
       "",
-      `- 时间：${record.at}`,
-      `- 结果：${record.status}`,
-      `- 会话角色：${record.role ?? "未知"}`,
-      `- 动作：${record.actions.length === 0 ? "无" : record.actions.join(" → ")}`,
-      `- 提示场景：${record.hint ?? "无"}`,
-      `- 门牌：\`${request.path}\``,
+      t("url.journal.at", { at: record.at }),
+      t("url.journal.status", { status: record.status }),
+      t("url.journal.role", { role: record.role ?? t("url.journal.unknown") }),
+      t("url.journal.actions", {
+        actions: record.actions.length === 0 ? t("url.journal.none") : record.actions.join(" → "),
+      }),
+      t("url.journal.hint_scenario", { hint: record.hint ?? t("url.journal.none") }),
+      t("url.journal.path", { path: request.path }),
     ].join("\n"),
   );
 }
@@ -1495,24 +1612,42 @@ async function configView(request: ViewRequest): Promise<InternalResource> {
   const secret = maskSecret(readApiKey(config));
   const loaded = runtime.loaded.map((path) => `\`${path}\``).join(" → ");
   const lines = [
-    "# 插件配置",
+    t("url.config.title"),
     "",
-    loaded.length > 0
-      ? `- **当前生效文件**：${loaded}（修改配置请直接编辑当前生效文件，勿在同目录另建别名覆盖）`
-      : "- **当前生效文件**：（未发现配置文件）",
-    `- 候选路径：全局 \`${runtime.paths.global}\`；项目 \`${runtime.paths.project}\``,
-    `- 探测：${runtime.status.healthy ? `healthy（${runtime.status.version ?? "版本未知"}）` : `degraded（${runtime.status.error ?? "未探测"}）`}`,
-    `- 密钥：\`${config.apiKeyEnvVar}\` = \`${secret}\``,
+    loaded.length > 0 ? t("url.config.active_file", { files: loaded }) : t("url.config.no_file"),
+    t("url.config.candidates", { global: runtime.paths.global, project: runtime.paths.project }),
+    runtime.status.healthy
+      ? t("url.config.probe_healthy", {
+          version: runtime.status.version ?? t("url.root.version_unknown"),
+        })
+      : t("url.config.probe_degraded", {
+          error: runtime.status.error ?? t("url.root.not_probed"),
+        }),
+    t("url.config.secret", { env: config.apiKeyEnvVar, masked: secret }),
     "",
-    "## Bank",
+    t("url.config.banks_heading"),
     "",
   ];
   for (const bank of config.banks) {
+    const recallTags = bank.recall.tags.join(t("url.list_separator"));
+    const retainTags = bank.retain.constantTags.join(t("url.list_separator"));
     lines.push(
-      `- \`${bank.id}\`（bankId \`${bank.bankId}\`，${bank.access}）`,
-      `  - 职责描述：${bank.description ?? "**缺失** —— 供主代理与检索子代理选库，请在 banks[].description 补一句"}`,
-      `  - recall：${bank.recall.enabled ? "开" : "关"}，maxTokens ${bank.recall.maxTokens}，coldStart ${bank.recall.coldStart}，tagsMatch ${bank.recall.tagsMatch}，tags [${bank.recall.tags.join("、")}]`,
-      `  - retain：${bank.retain.mode}，scopes ${JSON.stringify(bank.retain.scopes)}，constantTags [${bank.retain.constantTags.join("、")}]${bank.retain.autoTarget === false ? "，**自动选库排除（需显式 target）**" : ""}`,
+      t("url.config.bank_line", { id: bank.id, bankId: bank.bankId, access: bank.access }),
+      t("url.config.bank_description", {
+        description: bank.description ?? t("url.config.bank_description_missing"),
+      }),
+      t("url.config.bank_recall", {
+        enabled: bank.recall.enabled ? t("url.config.on") : t("url.config.off"),
+        maxTokens: bank.recall.maxTokens,
+        coldStart: bank.recall.coldStart,
+        tagsMatch: bank.recall.tagsMatch,
+        tags: recallTags,
+      }),
+      t(bank.retain.autoTarget === false ? "url.config.bank_retain_excluded" : "url.config.bank_retain", {
+        mode: bank.retain.mode,
+        scopes: JSON.stringify(bank.retain.scopes),
+        tags: retainTags,
+      }),
     );
   }
 
@@ -1527,8 +1662,8 @@ async function configView(request: ViewRequest): Promise<InternalResource> {
   }
 
   const activeSections: ReadonlyArray<[string, Array<[string, unknown]>]> = [
-    ["## 核心与检索配置（生效中）", grouped.active],
-    ["## 高级配置", grouped.advanced],
+    [t("url.config.section_active"), grouped.active],
+    [t("url.config.section_advanced"), grouped.advanced],
   ];
   for (const [title, entries] of activeSections) {
     if (entries.length === 0) continue;
@@ -1537,19 +1672,24 @@ async function configView(request: ViewRequest): Promise<InternalResource> {
   }
   const legacyEntries = grouped.legacy;
   if (legacyEntries.length > 0) {
-    lines.push("", "## 旧版 / 兼容配置", "");
+    lines.push("", t("url.config.section_legacy"), "");
     if (legacyLanesActive(config)) {
       renderConfigEntries(lines, legacyEntries);
     } else {
       lines.push(
-        `_当前模式（routingMode=${config.routingMode}, recallMode=${config.recallMode}, passiveTriggers=${JSON.stringify(config.passiveTriggers)}）下未激活，共 ${legacyEntries.length} 项兼容/旧版键处于静默状态。_`,
+        t("url.config.legacy_collapsed", {
+          routing: config.routingMode,
+          recall: config.recallMode,
+          triggers: JSON.stringify(config.passiveTriggers),
+          count: legacyEntries.length,
+        }),
       );
     }
   }
   if (config.warnings !== undefined && config.warnings.length > 0) {
-    lines.push("", "## 配置迁移警告", "");
+    lines.push("", t("url.config.section_warnings"), "");
     for (const warning of config.warnings) {
-      lines.push(`- \`${warning.key}\`：${warning.message}`);
+      lines.push(t("url.config.warning_line", { key: warning.key, message: warning.message }));
     }
   }
   return viewResource(request, lines.join("\n"));

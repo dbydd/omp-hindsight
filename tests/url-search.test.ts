@@ -131,12 +131,12 @@ describe("url: 根与 bank 发现", () => {
     setRuntime(runtime);
     const content = (await readHindsightResource("hindsight://", ctxOf("sess-main"))).content;
 
-    expect(content).toContain("# Hindsight 资源树");
+    expect(content).toContain("# Hindsight resource tree");
     expect(content).toContain("工程决策与部署记录");
     expect(content).toContain("hindsight://vault/recall?query=");
     expect(content).toContain("hindsight://vault/documents?query=");
     expect(content).toContain("hindsight://vault/attachments");
-    expect(content).toContain("## 运维");
+    expect(content).toContain("## Operations");
     expect(content).toContain("plugin/config");
     expect(content).toContain("plugin/status.json");
   });
@@ -156,8 +156,8 @@ describe("url: 根与 bank 发现", () => {
     expect(content).not.toContain("hindsight://vault/operations");
 
     const config = (await readHindsightResource("hindsight://plugin/config", ctxOf("sess-seeker"))).content;
-    expect(config).toContain("主会话专属视图");
-    expect(config).not.toContain("# 插件配置");
+    expect(config).toContain("Main-session-only view");
+    expect(config).not.toContain("# Plugin config");
   });
 
   test("bank 根同时给召回、文档、观测、知识库与心智模型入口", async () => {
@@ -167,7 +167,7 @@ describe("url: 根与 bank 发现", () => {
     setRuntime(runtime);
     const content = (await readHindsightResource("hindsight://vault", ctxOf("sess-main"))).content;
 
-    expect(content).toContain("# Bank：vault");
+    expect(content).toContain("# Bank: vault");
     expect(content).toContain("hindsight://vault/recall?query=");
     expect(content).toContain("hindsight://vault/documents?query=");
     expect(content).toContain("hindsight://vault/observations?query=");
@@ -200,20 +200,20 @@ describe("url: 旧地址与别名保持兼容", () => {
     expect(banks).toBe(direct);
     expect(vaults).toBe(direct);
     expect((await readHindsightResource("hindsight://banks", ctxOf("sess-main"))).content).toContain(
-      "# Hindsight 资源树",
+      "# Hindsight resource tree",
     );
   });
 
   test("单数 vault 不被当作前缀保留字：它就是配置里的真实 bank 短名", async () => {
     vaultRuntime();
     const content = (await readHindsightResource("hindsight://vault", ctxOf("sess-main"))).content;
-    expect(content).toContain("# Bank：vault");
+    expect(content).toContain("# Bank: vault");
   });
 
   test(":bank/kb 仍落到知识库树", async () => {
     vaultRuntime();
     const content = (await readHindsightResource("hindsight://vault/kb", ctxOf("sess-main"))).content;
-    expect(content).toContain("# 知识库：vault");
+    expect(content).toContain("# Knowledge base: vault");
   });
 
   test("语义 facts/<非 UUID> 走召回，而不是拿关键词当实体 id", async () => {
@@ -228,7 +228,7 @@ describe("url: 旧地址与别名保持兼容", () => {
     const content = (await readHindsightResource("hindsight://vault/facts/attention", ctxOf("sess-main"))).content;
 
     expect(seen).toEqual(["attention"]);
-    expect(content).toContain("# 召回：attention");
+    expect(content).toContain("# Recall: attention");
     expect(content).toContain("hindsight://vault/facts/fact-1");
   });
 
@@ -332,11 +332,11 @@ describe("url: 查询改写、转义与分页", () => {
     ).content;
 
     expect(seen).toEqual(["向量 索引"]);
-    expect(content).toContain("# 召回：向量 索引");
+    expect(content).toContain("# Recall: 向量 索引");
     expect(content).toContain("hindsight://vault/facts/fact-1");
     expect(content).not.toContain("hindsight://vault/facts/fact-0");
-    expect(content).toContain("上一页");
-    expect(content).toContain("下一页");
+    expect(content).toContain("[Previous page]");
+    expect(content).toContain("[Next page]");
     expect(content).toContain("offset=2");
     expect(content).toContain("query=%E5%90%91%E9%87%8F+%E7%B4%A2%E5%BC%95");
   });
@@ -380,7 +380,7 @@ describe("url: 查询改写、转义与分页", () => {
     expect(calls[0]?.q).toBe("部署 门禁");
     expect(calls[0]?.limit).toBe(2);
     expect(content).toContain("hindsight://vault/documents/doc-1");
-    expect(content).toContain("下一页");
+    expect(content).toContain("[Next page]");
     expect(content).toContain("offset=2");
     expect(content).toContain("query=%E9%83%A8%E7%BD%B2+%E9%97%A8%E7%A6%81");
   });
@@ -408,7 +408,7 @@ describe("url: 查询改写、转义与分页", () => {
       )
     ).content;
     expect(listed).toContain("hindsight://vault/documents/2026-03/deploy.md/chunks/0");
-    expect(listed).toContain("下一页");
+    expect(listed).toContain("[Next page]");
 
     const sparse = (
       await readHindsightResource(
@@ -578,7 +578,7 @@ describe("url: 路由级 immutable 与附件 locate", () => {
 
     const resolved = await readHindsightResource("hindsight://vault/attachments/att-1.png", session);
     expect(resolved.sourcePath).toBe(located!);
-    expect(resolved.content).toContain("# 附件：att-1.png");
+    expect(resolved.content).toContain("# Attachment: att-1.png");
   });
 });
 
@@ -618,7 +618,7 @@ describe("url: 证据链与缺口引导", () => {
     const fact = (await readHindsightResource("hindsight://vault/facts/fact-1", session)).content;
     expect(fact).toContain("hindsight://vault/documents/2026-03/deploy.md");
     expect(fact).toContain("hindsight://vault/chunks/chunk-9");
-    expect(fact).toContain("证据链");
+    expect(fact).toContain("Evidence");
 
     const chunk = (await readHindsightResource("hindsight://vault/chunks/chunk-9", session)).content;
     expect(chunk).toContain("hindsight://vault/documents/2026-03/deploy.md");
@@ -626,7 +626,7 @@ describe("url: 证据链与缺口引导", () => {
 
     const doc = (await readHindsightResource("hindsight://vault/documents/2026-03/deploy.md", session)).content;
     expect(doc).toContain("hindsight://vault/documents/2026-03/deploy.md/chunks");
-    expect(doc).toContain("## 深搜");
+    expect(doc).toContain("## Deep search");
   });
 
   test("缺口、未知 bank、404 与缺查询都给端点/下一步提示，不伪造内容", async () => {
@@ -641,28 +641,28 @@ describe("url: 证据链与缺口引导", () => {
     const session = ctxOf("sess-main");
 
     const gap = (await readHindsightResource("hindsight://vault/stats", session)).content;
-    expect(gap).toContain("服务端端点");
-    expect(gap).toContain("缺口");
-    expect(gap).toContain("可用替代");
-    expect(gap).toContain("## 导航");
+    expect(gap).toContain("Server endpoint");
+    expect(gap).toContain("Gap:");
+    expect(gap).toContain("Available alternatives");
+    expect(gap).toContain("## Navigation");
 
     const modelIndexGap = (await readHindsightResource("hindsight://vault/mental-models/index", session)).content;
-    expect(modelIndexGap).toContain("服务端端点");
+    expect(modelIndexGap).toContain("Server endpoint");
 
     const unknownBank = (await readHindsightResource("hindsight://nope", session)).content;
-    expect(unknownBank).toContain("没有这个 bank");
+    expect(unknownBank).toContain("No such bank");
     expect(unknownBank).toContain("`vault`");
 
     const missingDoc = (await readHindsightResource("hindsight://vault/documents/missing.md", session)).content;
-    expect(missingDoc).toContain("不存在");
-    expect(missingDoc).toContain("## 下一步");
+    expect(missingDoc).toContain("Not found");
+    expect(missingDoc).toContain("## Next steps");
 
     const noQuery = (await readHindsightResource("hindsight://vault/recall", session)).content;
-    expect(noQuery).toContain("需要查询词");
+    expect(noQuery).toContain("A query is required");
     expect(noQuery).toContain("?query=");
 
     const unknownPath = (await readHindsightResource("hindsight://vault/not-a-route", session)).content;
-    expect(unknownPath).toContain("没有这条路径");
+    expect(unknownPath).toContain("No such path");
   });
 
   test("getChunk 是全局端点：bank_id 不匹配按不存在处理", async () => {
@@ -671,7 +671,7 @@ describe("url: 证据链与缺口引导", () => {
     setRuntime(runtime);
 
     const content = (await readHindsightResource("hindsight://vault/chunks/chunk-0", ctxOf("sess-main"))).content;
-    expect(content).toContain("属于另一个 bank");
+    expect(content).toContain("belongs to another bank");
   });
 });
 
@@ -724,14 +724,14 @@ describe("url: plugin/config 配置视图", () => {
     configRuntime();
     const content = (await readHindsightResource("hindsight://plugin/config", ctxOf("sess-main"))).content;
 
-    expect(content).toContain("**当前生效文件**");
+    expect(content).toContain("**Active file**");
     expect(content).toContain(`\`${globalPath}\` → \`${projectPath}\``);
-    expect(content).toContain("勿在同目录另建别名覆盖");
-    expect(content).toContain("## 核心与检索配置（生效中）");
+    expect(content).toContain("do not create an alias in the same directory to shadow it");
+    expect(content).toContain("## Core and recall config (active)");
     expect(content).toContain("recallModelRole");
-    expect(content).toContain("## 高级配置");
-    expect(content).toContain("## 旧版 / 兼容配置");
-    expect(content).toContain("下未激活");
+    expect(content).toContain("## Advanced config");
+    expect(content).toContain("## Legacy / compatibility config");
+    expect(content).toContain("Not active under the current mode");
     expect(content).not.toContain("recallRerankJudge = ");
     expect(content).not.toContain("warnings = ");
     expect(content).not.toContain("recallTriggers = ");
@@ -741,17 +741,17 @@ describe("url: plugin/config 配置视图", () => {
     configRuntime({ routingMode: "judge" });
     const content = (await readHindsightResource("hindsight://plugin/config", ctxOf("sess-main"))).content;
 
-    expect(content).toContain("## 旧版 / 兼容配置");
+    expect(content).toContain("## Legacy / compatibility config");
     expect(content).toContain("`recallRerankJudge` = `true`");
-    expect(content).not.toContain("下未激活");
+    expect(content).not.toContain("Not active under the current mode");
   });
 
   test("配置迁移警告单独成段，不混进全局键", async () => {
     configRuntime({ recallTriggers: ["bogus"] });
     const content = (await readHindsightResource("hindsight://plugin/config", ctxOf("sess-main"))).content;
 
-    expect(content).toContain("## 配置迁移警告");
-    expect(content).toContain("未识别的旧触发点");
+    expect(content).toContain("## Config migration warnings");
+    expect(content).toContain("Unrecognized legacy trigger");
     expect(content).not.toContain("`warnings` =");
   });
 });

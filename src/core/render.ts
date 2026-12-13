@@ -11,6 +11,7 @@ import type {
   KnowledgePageResponse,
   MentalModelResponse,
 } from "@vectorize-io/hindsight-client";
+import { t } from "./i18n.ts";
 import { buildPath, buildUrl, type LocalFileResolution } from "./paths.ts";
 import type { QueuedRetry, QueueSnapshot } from "./queue.ts";
 import type { ChunkView, MemoryDetail, OperationStatus } from "./types.ts";
@@ -115,22 +116,22 @@ function tableCell(text: string, limit = 120): string {
 export function renderRecallList(input: RecallListRenderInput): string {
   const { bank, query, note, items, total, offset, limit, selfUrl } = input;
   const lines = [
-    `# 召回：${query}`,
+    t("render.recall.title", { query }),
     "",
-    `- Bank: \`${bank}\``,
-    `- 命中：${total} 条（本次显示 ${items.length} 条，offset ${offset}，limit ${limit}）`,
-    `- 说明：${note}`,
-    `- 本页：\`${selfUrl}\``,
+    t("render.bank", { bank }),
+    t("render.recall.hits", { total, shown: items.length, offset, limit }),
+    t("render.recall.note", { note }),
+    t("render.recall.self", { url: selfUrl }),
   ];
   if (input.scope !== null && input.scope !== undefined && input.scope.length > 0) {
-    lines.push(`- 范围：${input.scope}`);
+    lines.push(t("render.recall.scope", { scope: input.scope }));
   }
   lines.push("");
 
   if (items.length === 0) {
-    lines.push("_没有命中的事实。_", "", "## 继续");
+    lines.push(t("render.recall.empty"), "", t("render.section.continue"));
   } else {
-    lines.push("| Fact | 类型 | 日期 | 证据链 |", "| --- | --- | --- | --- |");
+    lines.push(t("render.recall.table_header"), "| --- | --- | --- | --- |");
     for (const item of items) {
       const factPath = buildPath(":bank/facts/:id", { bank, id: item.id });
       const evidence: string[] = [];
@@ -147,21 +148,31 @@ export function renderRecallList(input: RecallListRenderInput): string {
         );
       }
       lines.push(
-        `| [\`${item.id}\`](${factPath}) ${tableCell(item.text)} | ${item.type ?? "unknown"} | ${item.date ?? "—"} | ${
+        `| [\`${item.id}\`](${factPath}) ${tableCell(item.text)} | ${item.type ?? t("render.unknown")} | ${item.date ?? "—"} | ${
           evidence.length === 0 ? "—" : evidence.join(" · ")
         } |`,
       );
     }
     lines.push("");
-    if (input.prevUrl !== null && input.prevUrl !== undefined) lines.push(`- [上一页](${input.prevUrl})`);
-    if (input.nextUrl !== null && input.nextUrl !== undefined) lines.push(`- [下一页](${input.nextUrl})`);
-    lines.push("## 继续");
+    if (input.prevUrl !== null && input.prevUrl !== undefined) {
+      lines.push(t("render.pagination.previous", { url: input.prevUrl }));
+    }
+    if (input.nextUrl !== null && input.nextUrl !== undefined) {
+      lines.push(t("render.pagination.next", { url: input.nextUrl }));
+    }
+    lines.push(t("render.section.continue"));
   }
   lines.push(
-    `- 换关键词：\`${buildUrl(":bank/recall", { bank }, { query: "<关键词>" })}\``,
-    `- 只看观测：\`${buildUrl(":bank/observations", { bank }, { query: "<关键词>" })}\``,
-    `- 浏览文档：\`${buildUrl(":bank/documents", { bank }, { query: "<关键词>" })}\``,
-    `- Bank 根：\`${buildPath(":bank", { bank })}\``,
+    t("render.recall.next_query", {
+      url: buildUrl(":bank/recall", { bank }, { query: t("render.example.query") }),
+    }),
+    t("render.recall.observations", {
+      url: buildUrl(":bank/observations", { bank }, { query: t("render.example.query") }),
+    }),
+    t("render.recall.documents", {
+      url: buildUrl(":bank/documents", { bank }, { query: t("render.example.query") }),
+    }),
+    t("render.bank_root", { path: buildPath(":bank", { bank }) }),
   );
   lines.push("");
   return lines.join("\n");
@@ -180,9 +191,14 @@ export interface ResourceErrorRenderInput {
 }
 
 export function renderResourceError(input: ResourceErrorRenderInput): string {
-  const lines = [`# ${input.title}`, "", `- 目标：\`${input.path}\``, `- ${input.detail}`];
+  const lines = [
+    `# ${input.title}`,
+    "",
+    t("render.error.target", { path: input.path }),
+    t("render.error.detail", { detail: input.detail }),
+  ];
   if (input.nextSteps !== undefined && input.nextSteps.length > 0) {
-    lines.push("", "## 下一步", ...input.nextSteps.map((step) => `- ${step}`));
+    lines.push("", t("render.error.next"), ...input.nextSteps.map((step) => `- ${step}`));
   }
   return lines.join("\n");
 }
@@ -197,19 +213,19 @@ export interface ResourceGapRenderInput {
 /** 缺口是“端点没封装”，不是“数据不存在”：端点、原因、替代入口分开写。 */
 export function renderResourceGap(input: ResourceGapRenderInput): string {
   return [
-    `# 暂不可读：${input.path}`,
+    t("render.gap.title", { path: input.path }),
     "",
-    `- 服务端端点：\`${input.endpoint}\``,
-    `- 缺口：${input.gap}`,
-    `- 可用替代：`,
+    t("render.gap.endpoint", { endpoint: input.endpoint }),
+    t("render.gap.reason", { gap: input.gap }),
+    t("render.gap.alternatives"),
     ...(input.alternatives !== undefined && input.alternatives.length > 0
       ? input.alternatives.map((alternative) => `  - ${alternative}`)
-      : ["  - 暂无替代入口。"]),
+      : [t("render.gap.no_alternatives")]),
     "",
-    "## 导航",
+    t("render.gap.nav"),
     "",
-    "- 资源树：`hindsight://`",
-    "- 召回模板：`hindsight://<bank>/recall?query=<关键词>`",
+    t("render.gap.tree"),
+    t("render.gap.recall_template"),
   ].join("\n");
 }
 
@@ -239,59 +255,70 @@ export interface DocumentListRenderInput {
 export function renderDocumentList(input: DocumentListRenderInput): string {
   const { bank, items, total, limit, offset, q } = input;
   const lines: string[] = [
-    `# Documents: ${bank}`,
+    t("render.docs.title", { bank }),
     "",
-    `- Total: ${total}`,
-    `- Showing: ${items.length} (offset ${offset}, limit ${limit})`,
+    t("render.docs.total", { total }),
+    t("render.docs.showing", { shown: items.length, offset, limit }),
   ];
   if (q !== undefined && q.length > 0) {
-    lines.push(`- Query: ${q}`);
+    lines.push(t("render.docs.query", { query: q }));
   }
-  lines.push(
-    "- Note: Hindsight 服务端目前不提供跨 bank 的附件全局索引；图片与附件需通过文档内的图片占位符或引用路径查看。",
-    "",
-  );
+  lines.push(t("render.docs.note"), "");
 
   if (items.length === 0) {
-    lines.push("_No documents found._");
+    lines.push(t("render.docs.empty"));
   } else {
     for (const item of items) {
       const path = buildPath(":bank/documents/:doc", { bank, doc: item.id });
       const chars = item.text_length ?? 0;
       const units = item.memory_unit_count ?? 0;
-      const unitWord = units === 1 ? "memory unit" : "memory units";
+      const unitWord = t(units === 1 ? "render.docs.unit_one" : "render.docs.unit_other");
       const created = item.created_at ?? "—";
       const updated = item.updated_at ?? "—";
-      const meta = `${chars} chars · ${units} ${unitWord} · created ${created} · updated ${updated}`;
+      const meta = t("render.docs.meta", {
+        chars,
+        units,
+        unit: unitWord,
+        created,
+        updated,
+      });
       const tagsStr = item.tags && item.tags.length > 0 ? ` · tags: [${item.tags.join(", ")}]` : "";
-      lines.push(`- \`${item.id}\``, `  - 门牌：\`${path}\``, `  - ${meta}${tagsStr}`);
+      lines.push(`- \`${item.id}\``, t("render.docs.anchor", { path }), `  - ${meta}${tagsStr}`);
     }
   }
 
   if (items.length > 0) {
     lines.push(
       "",
-      "## 深搜",
+      t("render.section.deep_search"),
       "",
-      `- 精确文档：直接读文档门牌（id 可含目录，例如 \`2026-03/notes.md\`）。`,
-      `- 带查询：\`${buildUrl(":bank/documents", { bank }, { query: "<关键词>", limit })}\`（\`q\` 与 \`query\` 两种拼写都接受，原生 \`read\` 原样透传）。`,
-      `- 语义召回：\`${buildUrl(":bank/recall", { bank }, { query: "<关键词>" })}\`。`,
+      t("render.docs.exact"),
+      t("render.docs.query_url", {
+        url: buildUrl(":bank/documents", { bank }, { query: t("render.example.query"), limit }),
+      }),
+      t("render.semantic_recall", {
+        url: buildUrl(":bank/recall", { bank }, { query: t("render.example.query") }),
+      }),
     );
   }
 
   if (offset > 0 || offset + limit < total) {
-    lines.push("", "## 翻页");
+    lines.push("", t("render.section.pagination"));
     if (offset > 0) {
       const prevOffset = Math.max(0, offset - limit);
       const prev = buildUrl(":bank/documents", { bank }, { query: q, limit, offset: prevOffset });
-      lines.push(`- [上一页](${prev})（offset ${prevOffset}）`);
+      lines.push(t("render.docs.prev", { url: prev, offset: prevOffset }));
     }
     if (offset + limit < total) {
       const nextOffset = offset + limit;
       const next = buildUrl(":bank/documents", { bank }, { query: q, limit, offset: nextOffset });
-      lines.push(`- [下一页](${next})（offset ${nextOffset}）`);
+      lines.push(t("render.docs.next", { url: next, offset: nextOffset }));
     }
-    lines.push(`- 当前页：\`${buildUrl(":bank/documents", { bank }, { query: q, limit, offset })}\``);
+    lines.push(
+      t("render.docs.current", {
+        url: buildUrl(":bank/documents", { bank }, { query: q, limit, offset }),
+      }),
+    );
   }
 
   lines.push("");
@@ -310,49 +337,71 @@ export function renderDocument(input: DocumentRenderInput): string {
   const lines: string[] = [`# ${document.id}`, ""];
 
   if (localFile !== undefined && localFile !== null) {
-    lines.push(`> [Local File Anchor]: ${localFile.localPath} (Exists: ${localFile.exists})`, "");
+    lines.push(
+      t("render.doc.local_anchor", {
+        path: localFile.localPath,
+        exists: String(localFile.exists),
+      }),
+      "",
+    );
   }
 
   lines.push(
-    `- Bank: \`${bank}\``,
-    `- Path: \`${buildPath(":bank/documents/:doc", { bank, doc: document.id })}\``,
-    `- Created: ${document.created_at}`,
-    `- Updated: ${document.updated_at}`,
-    `- Memory units: ${document.memory_unit_count}`,
+    t("render.bank", { bank }),
+    t("render.path", { path: buildPath(":bank/documents/:doc", { bank, doc: document.id }) }),
+    t("render.doc.created", { value: document.created_at }),
+    t("render.doc.updated", { value: document.updated_at }),
+    t("render.doc.memory_units", { count: document.memory_unit_count }),
   );
   if (document.tags !== undefined && document.tags.length > 0) {
-    lines.push(`- Tags: ${document.tags.join(", ")}`);
+    lines.push(t("render.doc.tags", { tags: document.tags.join(", ") }));
   }
   lines.push(
-    `- Chunks: \`${buildUrl(":bank/documents/:doc/chunks", { bank, doc: document.id }, { limit: 50, offset: 0 })}\``,
+    t("render.doc.chunks", {
+      url: buildUrl(":bank/documents/:doc/chunks", { bank, doc: document.id }, { limit: 50, offset: 0 }),
+    }),
   );
 
   const attachments = document.attachments ?? [];
   if (attachments.length > 0) {
-    lines.push("", "## Attachments", "");
+    lines.push("", t("render.section.attachments"), "");
     for (const attachment of attachments) {
       const extension = attachmentExtension(attachment.media_type);
       const path = buildPath(":bank/attachments/:id", { bank, id: `${attachment.id}${extension}` });
-      const name = attachment.filename === null || attachment.filename === undefined ? "" : ` (${attachment.filename})`;
+      const id = `${attachment.id}${extension}`;
+      const mediaType = attachment.media_type;
+      const bytes = attachment.byte_size;
       lines.push(
-        `- [\`${attachment.id}${extension}\`](${path})${name} — ${attachment.media_type} · ${attachment.byte_size} bytes`,
+        attachment.filename === null || attachment.filename === undefined
+          ? t("render.doc.attachment", { id, url: path, mediaType, bytes })
+          : t("render.doc.attachment_named", {
+              id,
+              url: path,
+              filename: attachment.filename,
+              mediaType,
+              bytes,
+            }),
       );
     }
   }
 
   lines.push(
     "",
-    "## 深搜",
+    t("render.section.deep_search"),
     "",
-    `- 文档列表：\`${buildUrl(":bank/documents", { bank }, { query: "<关键词>" })}\``,
-    `- 语义召回：\`${buildUrl(":bank/recall", { bank }, { query: "<关键词>" })}\``,
-    `- Bank 根：\`${buildPath(":bank", { bank })}\``,
+    t("render.doc.documents_url", {
+      url: buildUrl(":bank/documents", { bank }, { query: t("render.example.query") }),
+    }),
+    t("render.semantic_recall", {
+      url: buildUrl(":bank/recall", { bank }, { query: t("render.example.query") }),
+    }),
+    t("render.bank_root", { path: buildPath(":bank", { bank }) }),
   );
 
   lines.push("", "---", "");
   lines.push(
     document.original_text === null
-      ? "_Original text was not stored for this document._"
+      ? t("render.doc.no_original")
       : renderAttachments(document.original_text, bank),
   );
   lines.push("");
@@ -367,14 +416,21 @@ export interface ChunkRenderInput {
 export function renderChunk(input: ChunkRenderInput): string {
   const { bank, chunk } = input;
   return [
-    `# Chunk ${chunk.chunk_index} of ${chunk.document_id}`,
+    t("render.chunk.title", { index: chunk.chunk_index, document: chunk.document_id }),
     "",
-    `- Chunk: \`${chunk.chunk_id}\``,
-    `- Path: \`${buildPath(":bank/chunks/:id", { bank, id: chunk.chunk_id })}\``,
-    `- Document: \`${buildPath(":bank/documents/:doc", { bank, doc: chunk.document_id })}\``,
-    `- Document chunks: \`${buildUrl(":bank/documents/:doc/chunks", { bank, doc: chunk.document_id }, { limit: 50, offset: 0 })}\``,
-    `- Created: ${chunk.created_at}`,
-    `- Truncated: ${chunk.truncated === true}`,
+    t("render.chunk.chunk", { id: chunk.chunk_id }),
+    t("render.path", { path: buildPath(":bank/chunks/:id", { bank, id: chunk.chunk_id }) }),
+    t("render.chunk.document", {
+      path: buildPath(":bank/documents/:doc", { bank, doc: chunk.document_id }),
+    }),
+    t("render.chunk.document_chunks", {
+      url: buildUrl(":bank/documents/:doc/chunks", {
+        bank,
+        doc: chunk.document_id,
+      }, { limit: 50, offset: 0 }),
+    }),
+    t("render.doc.created", { value: chunk.created_at }),
+    t("render.chunk.truncated", { value: String(chunk.truncated === true) }),
     "",
     "---",
     "",
@@ -397,14 +453,18 @@ export interface ChunkListRenderInput {
 export function renderChunkList(input: ChunkListRenderInput): string {
   const { bank, documentId, chunks, total } = input;
   const lines = [
-    `# Chunks of ${documentId}`,
+    t("render.chunk_list.title", { document: documentId }),
     "",
-    `- Document: \`${buildPath(":bank/documents/:doc", { bank, doc: documentId })}\``,
-    `- Listed: ${chunks.length}${total !== undefined ? ` of ${total}` : ""}`,
+    t("render.chunk.document", {
+      path: buildPath(":bank/documents/:doc", { bank, doc: documentId }),
+    }),
+    total !== undefined
+      ? t("render.chunk_list.listed_of", { count: chunks.length, total })
+      : t("render.chunk_list.listed", { count: chunks.length }),
     "",
   ];
   if (chunks.length === 0) {
-    lines.push("_No chunks._");
+    lines.push(t("render.chunk_list.empty"));
   } else {
     for (const chunk of chunks) {
       const preview = chunk.chunk_text.replace(/\s+/g, " ").slice(0, 120);
@@ -422,24 +482,32 @@ export function renderChunkList(input: ChunkListRenderInput): string {
   const limit = input.limit ?? chunks.length;
   const pageTotal = input.total ?? chunks.length;
   if (offset > 0 || offset + limit < pageTotal) {
-    lines.push("", "## 翻页");
+    lines.push("", t("render.section.pagination"));
     if (offset > 0) {
       const prevOffset = Math.max(0, offset - limit);
       lines.push(
-        `- [上一页](${buildUrl(":bank/documents/:doc/chunks", { bank, doc: documentId }, { limit, offset: prevOffset })})（offset ${prevOffset}）`,
+        t("render.docs.prev", {
+          url: buildUrl(":bank/documents/:doc/chunks", { bank, doc: documentId }, { limit, offset: prevOffset }),
+          offset: prevOffset,
+        }),
       );
     }
     if (offset + limit < pageTotal) {
       const nextOffset = offset + limit;
       lines.push(
-        `- [下一页](${buildUrl(":bank/documents/:doc/chunks", { bank, doc: documentId }, { limit, offset: nextOffset })})（offset ${nextOffset}）`,
+        t("render.docs.next", {
+          url: buildUrl(":bank/documents/:doc/chunks", { bank, doc: documentId }, { limit, offset: nextOffset }),
+          offset: nextOffset,
+        }),
       );
     }
   }
   lines.push(
     "",
-    `- 文档：\`${buildPath(":bank/documents/:doc", { bank, doc: documentId })}\``,
-    `- 稳定分块叶：用上表的 \`chunks/<序号>\` 门牌；序号是服务端 \`chunk_index\`，不是列表偏移。`,
+    t("render.chunk.document", {
+      path: buildPath(":bank/documents/:doc", { bank, doc: documentId }),
+    }),
+    t("render.chunk_list.stable_hint"),
   );
   lines.push("");
   return lines.join("\n");
@@ -457,39 +525,45 @@ export interface MemoryRenderInput {
 export function renderMemory(input: MemoryRenderInput): string {
   const { bank, memory } = input;
   const lines = [
-    `# Fact ${memory.id}`,
+    t("render.memory.title", { id: memory.id }),
     "",
-    `- Bank: \`${bank}\``,
-    `- Path: \`${buildPath(":bank/facts/:id", { bank, id: memory.id })}\``,
-    `- Type: ${memory.type ?? "unknown"}`,
-    `- Date: ${memory.date ?? "—"}`,
+    t("render.bank", { bank }),
+    t("render.path", { path: buildPath(":bank/facts/:id", { bank, id: memory.id }) }),
+    t("render.memory.type", { type: memory.type ?? t("render.unknown") }),
+    t("render.memory.date", { date: memory.date ?? "—" }),
   ];
   if (memory.context !== null && memory.context !== undefined && memory.context.trim().length > 0) {
-    lines.push(`- Context: ${memory.context}`);
+    lines.push(t("render.memory.context", { context: memory.context }));
   }
   if (memory.entities !== null && memory.entities !== undefined && memory.entities.length > 0) {
-    lines.push(`- Entities: ${memory.entities.join(", ")}`);
+    lines.push(t("render.memory.entities", { entities: memory.entities.join(", ") }));
   }
   if (memory.tags !== null && memory.tags !== undefined && memory.tags.length > 0) {
-    lines.push(`- Tags: ${memory.tags.join(", ")}`);
+    lines.push(t("render.doc.tags", { tags: memory.tags.join(", ") }));
   }
   if (memory.document_id !== null && memory.document_id !== undefined) {
-    lines.push(`- Document: \`${buildPath(":bank/documents/:doc", { bank, doc: memory.document_id })}\``);
-  }
-  if (memory.chunk_id !== null && memory.chunk_id !== undefined) {
-    lines.push(`- Chunk: \`${buildPath(":bank/chunks/:id", { bank, id: memory.chunk_id })}\``);
+    lines.push(
+      t("render.chunk.document", {
+        path: buildPath(":bank/documents/:doc", { bank, doc: memory.document_id }),
+      }),
+    );
   }
   if (memory.chunk_id !== null && memory.chunk_id !== undefined) {
     lines.push(
-      "- 证据链：`fact` → `chunk` → `document`；沿上面三门牌逐级核对原文与日期。",
+      t("render.memory.chunk", {
+        path: buildPath(":bank/chunks/:id", { bank, id: memory.chunk_id }),
+      }),
     );
+    lines.push(t("render.memory.evidence_chain"));
   }
   lines.push(
     "",
-    "## 深搜",
+    t("render.section.deep_search"),
     "",
-    `- 同库召回：\`${buildUrl(":bank/recall", { bank }, { query: "<关键词>" })}\``,
-    `- Bank 根：\`${buildPath(":bank", { bank })}\``,
+    t("render.semantic_recall", {
+      url: buildUrl(":bank/recall", { bank }, { query: t("render.example.query") }),
+    }),
+    t("render.bank_root", { path: buildPath(":bank", { bank }) }),
   );
   lines.push("", "---", "", memory.text ?? "", "");
   return lines.join("\n");
@@ -549,12 +623,12 @@ export function renderKnowledgePage(input: KnowledgePageRenderInput): string {
 function knowledgePageBody(page: KnowledgePageResponse, pendingOperationId: string | null): string {
   if (page.body !== null && page.body !== undefined && page.body.trim().length > 0) return page.body;
   if (pendingOperationId !== null) {
-    return `_内容正在构建中（任务 ID: ${pendingOperationId}）；构建还没写完，此刻的空正文不代表作用域内没有匹配事实。_`;
+    return t("render.page.pending", { id: pendingOperationId });
   }
   if (page.timestamp !== null && page.timestamp !== undefined) {
-    return `_This page has been indexed (at ${page.timestamp}), but contains no content because no matching facts (such as observations) were found in scope._`;
+    return t("render.page.indexed_empty", { time: page.timestamp });
   }
-  return "_This page has no content yet; initial build in progress._";
+  return t("render.page.empty");
 }
 
 /**
@@ -569,42 +643,38 @@ export function describeMentalModelState(
   isListView: boolean = false,
 ): string {
   const hasContent = typeof model.content === "string" && model.content.trim().length > 0;
-  const refreshedAt = model.last_refreshed_at ?? "未知时间";
+  const refreshedAt = model.last_refreshed_at ?? t("render.model.unknown_time");
 
   if (hasContent) {
-    const status = `内容已生成（最近刷新 ${refreshedAt}）`;
-    if (model.is_stale === true) {
-      return `${status} — 库内有新记忆等待下次刷新整合，当前呈现已归纳版本，非刷新失败。`;
-    }
-    return `${status} — 模型状态新鲜。`;
+    return t(model.is_stale === true ? "render.model.generated_stale" : "render.model.generated_fresh", {
+      time: refreshedAt,
+    });
   }
 
   if (pendingOperationId !== null) {
-    return `内容正在构建中（任务 ID: ${pendingOperationId}）；构建还没写完，此刻的空正文不代表没有可提取的内容。`;
+    return t("render.model.pending", { id: pendingOperationId });
   }
 
   if (model.last_refresh_failed_at !== null && model.last_refresh_failed_at !== undefined) {
-    return `刷新失败（失败时间 ${model.last_refresh_failed_at}）；当前无内容，可通过 refresh 重新触发。`;
+    return t("render.model.refresh_failed", { time: model.last_refresh_failed_at });
   }
 
   if (model.is_knowledge_page === true && (model.last_refreshed_at === null || model.last_refreshed_at === undefined)) {
-    return "知识页后台模型尚未完成构建。";
+    return t("render.model.kp_not_built");
   }
 
   if (model.last_refreshed_at !== null && model.last_refreshed_at !== undefined) {
     // 服务端 listMentalModels 默认不返回 content 字符串（为 null）以节约传输带宽；
     // 在列表视图中，只要刷新成功且无失败记录，应认定模型状态新鲜/就绪，避免将列表视图误判为“未提取到有效内容”。
     if (isListView || model.content === null) {
-      const status = `已完成构建（最近刷新 ${refreshedAt}）`;
-      if (model.is_stale === true) {
-        return `${status} — 库内有新记忆等待下次刷新整合。`;
-      }
-      return `${status} — 模型状态新鲜。`;
+      return t(model.is_stale === true ? "render.model.built_stale" : "render.model.built_fresh", {
+        time: refreshedAt,
+      });
     }
-    return `已完成刷新（${model.last_refreshed_at}），但在当前取材范围与过滤条件下未提取到有效内容。`;
+    return t("render.model.built_empty", { time: model.last_refreshed_at });
   }
 
-  return "_This mental model has no content yet; no refresh has finished._";
+  return t("render.model.empty");
 }
 
 export interface MentalModelRenderInput {
@@ -648,37 +718,46 @@ export interface OperationRenderInput {
 export function renderOperation(input: OperationRenderInput): string {
   const { bank, operation } = input;
   const lines = [
-    `# Operation ${operation.operation_id}`,
+    t("render.op.title", { id: operation.operation_id }),
     "",
-    `- Bank: \`${bank}\``,
-    `- Path: \`${buildPath(":bank/operations/:id", { bank, id: operation.operation_id })}\``,
-    `- Type: ${operation.operation_type ?? "unknown"}`,
-    `- Status: ${operation.status}`,
-    `- Created: ${operation.created_at ?? "—"}`,
-    `- Updated: ${operation.updated_at ?? "—"}`,
-    `- Completed: ${operation.completed_at ?? "—"}`,
-    `- Retries: ${operation.retry_count ?? 0}`,
+    t("render.bank", { bank }),
+    t("render.path", {
+      path: buildPath(":bank/operations/:id", { bank, id: operation.operation_id }),
+    }),
+    t("render.memory.type", { type: operation.operation_type ?? t("render.unknown") }),
+    t("render.op.status", { status: operation.status }),
+    t("render.doc.created", { value: operation.created_at ?? "—" }),
+    t("render.doc.updated", { value: operation.updated_at ?? "—" }),
+    t("render.op.completed", { value: operation.completed_at ?? "—" }),
+    t("render.op.retries", { count: operation.retry_count ?? 0 }),
   ];
   if (operation.next_retry_at !== null && operation.next_retry_at !== undefined) {
-    lines.push(`- Next retry: ${operation.next_retry_at}`);
+    lines.push(t("render.op.next_retry", { time: operation.next_retry_at }));
   }
   if (operation.error_message !== null && operation.error_message !== undefined) {
-    lines.push(`- Error: ${operation.error_message}`);
+    lines.push(t("render.op.error", { message: operation.error_message }));
   }
   if (operation.mental_model_id !== null && operation.mental_model_id !== undefined) {
     lines.push(
-      `- Mental model: \`${buildPath(":bank/mental-models/:id", { bank, id: operation.mental_model_id })}\``,
+      t("render.op.mental_model", {
+        path: buildPath(":bank/mental-models/:id", { bank, id: operation.mental_model_id }),
+      }),
     );
   }
 
   const progress = operation.progress;
   if (progress !== null && progress !== undefined) {
-    lines.push("", "## Progress", "", `- Stage: ${progress.stage} (${progress.at})`);
+    lines.push(
+      "",
+      t("render.op.progress"),
+      "",
+      t("render.op.stage", { stage: progress.stage, at: progress.at }),
+    );
     if (progress.processed !== null && progress.processed !== undefined) {
       lines.push(
         progress.total !== null && progress.total !== undefined
-          ? `- Processed: ${progress.processed} / ${progress.total}`
-          : `- Processed: ${progress.processed}`,
+          ? t("render.op.processed_total", { processed: progress.processed, total: progress.total })
+          : t("render.op.processed", { processed: progress.processed }),
       );
     }
     if (progress.detail !== null && progress.detail !== undefined) {
@@ -688,13 +767,23 @@ export function renderOperation(input: OperationRenderInput): string {
 
   const children = operation.child_operations;
   if (children !== null && children !== undefined && children.length > 0) {
-    lines.push("", "## Sub-operations", "");
+    lines.push("", t("render.op.sub_operations"), "");
     for (const child of children) {
       const items =
-        child.items_count === null || child.items_count === undefined ? "" : ` · ${child.items_count} items`;
-      const error = child.error_message === null || child.error_message === undefined ? "" : ` — ${child.error_message}`;
+        child.items_count === null || child.items_count === undefined
+          ? ""
+          : t("render.op.items", { count: child.items_count });
+      const error =
+        child.error_message === null || child.error_message === undefined
+          ? ""
+          : ` — ${child.error_message}`;
       lines.push(
-        `- \`${buildPath(":bank/operations/:id", { bank, id: child.operation_id })}\` — ${child.status}${items}${error}`,
+        t("render.op.child", {
+          path: buildPath(":bank/operations/:id", { bank, id: child.operation_id }),
+          status: child.status,
+          items,
+          error,
+        }),
       );
     }
   }
@@ -704,23 +793,23 @@ export function renderOperation(input: OperationRenderInput): string {
 
 export function renderQueue(snapshot: QueueSnapshot): string {
   const lines = [
-    "# Retry Queue",
+    t("render.queue.title"),
     "",
-    `- Pending: ${snapshot.pending.length}`,
-    `- Failed: ${snapshot.failed.length}`,
-    `- Corrupt: ${snapshot.corrupt.length}`,
+    t("render.queue.pending", { count: snapshot.pending.length }),
+    t("render.queue.failed", { count: snapshot.failed.length }),
+    t("render.queue.corrupt", { count: snapshot.corrupt.length }),
   ];
 
   for (const entry of snapshot.pending) lines.push(...queueEntryLines(entry));
   if (snapshot.pending.length > 0) lines.push("");
   if (snapshot.failed.length > 0) {
-    lines.push("## Failed", "");
+    lines.push(t("render.queue.failed_section"), "");
     for (const entry of snapshot.failed) lines.push(...queueEntryLines(entry));
     lines.push("");
   }
   if (snapshot.corrupt.length > 0) {
-    lines.push("## Corrupt", "");
-    for (const name of snapshot.corrupt) lines.push(`- \`${name}\` — unreadable payload, parked in failed/`);
+    lines.push(t("render.queue.corrupt_section"), "");
+    for (const name of snapshot.corrupt) lines.push(t("render.queue.corrupt_entry", { name }));
     lines.push("");
   }
   lines.push("");
@@ -732,15 +821,17 @@ export function renderQueueEntry(entry: QueuedRetry): string {
   const preview = typeof content === "string" ? content : JSON.stringify(content);
   const clipped = preview.replace(/\s+/g, " ").slice(0, 400);
   return [
-    `# Queued Retry ${entry.id}`,
+    t("render.queue.entry_title", { id: entry.id }),
     "",
-    `- Path: \`${buildPath("queue/:id", { id: entry.id })}\``,
-    `- State: ${entry.state}`,
-    `- Bank: \`${entry.bank}\``,
-    `- Attempts: ${entry.attempts}`,
-    `- Created: ${entry.createdAt}`,
-    `- Last error: ${entry.lastError ?? "—"}`,
-    `- Payload: ${typeof content === "string" ? "text" : "content blocks"}`,
+    t("render.path", { path: buildPath("queue/:id", { id: entry.id }) }),
+    t("render.queue.state", { state: entry.state }),
+    t("render.bank", { bank: entry.bank }),
+    t("render.queue.attempts", { count: entry.attempts }),
+    t("render.doc.created", { value: entry.createdAt }),
+    t("render.queue.last_error", { message: entry.lastError ?? "—" }),
+    t("render.queue.payload", {
+      kind: typeof content === "string" ? t("render.queue.payload_text") : t("render.queue.payload_blocks"),
+    }),
     "",
     "---",
     "",
@@ -751,6 +842,15 @@ export function renderQueueEntry(entry: QueuedRetry): string {
 
 function queueEntryLines(entry: QueuedRetry): string[] {
   const path = buildPath("queue/:id", { id: entry.id });
-  const error = entry.lastError === undefined ? "" : ` — last error: ${entry.lastError}`;
-  return [`- \`${path}\` — bank \`${entry.bank}\`, ${entry.state}, ${entry.attempts} attempts${error}`];
+  const error =
+    entry.lastError === undefined ? "" : t("render.queue.entry_last_error", { message: entry.lastError });
+  return [
+    t("render.queue.entry", {
+      path,
+      bank: entry.bank,
+      state: entry.state,
+      attempts: entry.attempts,
+      error,
+    }),
+  ];
 }

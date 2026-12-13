@@ -448,6 +448,16 @@
       "type": "string",
       "default": "info",
       "description": "debug | info | warn | error"
+    },
+    "locale": {
+      "type": "string",
+      "default": "auto",
+      "enum": [
+        "auto",
+        "en",
+        "zh"
+      ],
+      "description": "UI 与运行时提示语言（auto 按 OMP_HINDSIGHT_LOCALE / LC_ALL / LC_MESSAGES / LANG 自动检测，默认英文）"
     }
   }
 }

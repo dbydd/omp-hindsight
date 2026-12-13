@@ -139,7 +139,7 @@ describe("conversation fork staging", () => {
     expect(JSON.stringify(records)).toContain("RETAINED_DIALOGUE");
     const notice = records.at(-1)!;
     expect((notice.message as Record<string, unknown>).role).toBe("developer");
-    expect(String((notice.message as Record<string, unknown>).content)).toContain("不要继续");
+    expect(String((notice.message as Record<string, unknown>).content)).toContain("Do not continue");
     await rm(staged.stagingDir, { recursive: true, force: true });
   });
 
@@ -198,7 +198,7 @@ describe("native launch", () => {
     const target = join(artifactsDir, `${String(input.name)}-1.jsonl`);
     const targetRecords = (await readFile(target, "utf8")).split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line) as Record<string, unknown>);
     expect(targetRecords.find((record) => record.type === "session")?.cwd).toBe(cwd);
-    expect(JSON.stringify(targetRecords)).toContain("不要继续");
+    expect(JSON.stringify(targetRecords)).toContain("Do not continue");
   });
 
   test("effort is forwarded only when the host exposes task.enableEffort", async () => {

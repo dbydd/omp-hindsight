@@ -16,6 +16,7 @@ import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { cfgTaskEnableEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { t } from "../core/i18n.ts";
 import type { BankConfig, HindsightConfig } from "../core/types.ts";
 import type { RecallRequest } from "./recall-service.ts";
 
@@ -122,11 +123,6 @@ async function finalizeStaging(file: string, cwd: string): Promise<void> {
   await writeFile(file, `${output.join("\n")}\n`);
 }
 
-const FORK_NOTICE = [
-  "以上是父会话对话的副本，仅作背景上下文。",
-  "不要继续、修改或完成父代理的编码任务；只执行下面 Hindsight 记忆检索的分配。",
-].join("\n");
-
 /** Copy the parent conversation into a staging JSONL; unavailable sessions proceed un-forked. */
 export async function stageConversationFork(session: AgentSession, cwd: string): Promise<StagedFork | undefined> {
   await session.sessionManager.ensureOnDisk?.();
@@ -145,7 +141,12 @@ export async function stageConversationFork(session: AgentSession, cwd: string):
       resetInheritedCost: true,
       repairInterruptedTail: true,
     });
-    manager.appendMessage({ role: "developer", content: FORK_NOTICE, attribution: "agent", timestamp: Date.now() });
+    manager.appendMessage({
+      role: "developer",
+      content: t("recall.host.fork_notice"),
+      attribution: "agent",
+      timestamp: Date.now(),
+    });
     await manager.flush();
     await manager.close();
     manager = undefined;
@@ -166,32 +167,35 @@ export function buildRecallTaskPrompt(
   hints: readonly string[],
   forked: boolean,
 ): string {
-  const fallback = req.trigger === "post-compaction"
-    ? "父会话即将压缩上下文，请基于继承的当前对话找出接下来最关键的长期记忆、已确认决策、架构约束与历史踩坑，帮压缩后的主代理无缝衔接"
-    : "基于父对话的当前目标找出最相关的长期记忆。";
+  const fallback =
+    req.trigger === "post-compaction"
+      ? t("recall.host.fork_fallback_compaction")
+      : t("recall.host.fork_fallback_default");
   const query = req.query.trim() || fallback;
   const routes = banks.flatMap((bank) => [
-    `- hindsight://${bank.id}/recall?query=... · hindsight://${bank.id}/facts?q=...`,
-    `- hindsight://${bank.id}/documents/... · hindsight://${bank.id}/knowledge-base/... · hindsight://${bank.id}/attachments/...`,
+    t("recall.host.route_memories", { bank: bank.id }),
+    t("recall.host.route_documents", { bank: bank.id }),
   ]);
   return [
-    `你是 Hindsight 记忆检索子代理，为父代理 agent://${parentAgentId} 服务。`,
-    forked
-      ? "上面的对话是父代理上下文的副本，仅作背景：不要继续、修改或完成父代理的编码工作。"
-      : "不要继续、修改或完成父代理的编码工作。",
-    "只读检索：不要写入或修改 Hindsight，也不要编辑仓库代码。",
+    t("recall.host.role", { parentAgentId }),
+    forked ? t("recall.host.forked_context") : t("recall.host.no_parent_work"),
+    t("recall.host.read_only"),
     "",
-    `任务（${req.trigger}）：${query}`,
+    t("recall.host.task", { trigger: req.trigger, query }),
     "",
-    "已授权的库：",
-    ...banks.map((bank) => `- ${bank.id}${bank.description === null ? "" : ` — ${bank.description}`}`),
+    t("recall.host.authorized_banks"),
+    ...banks.map((bank) =>
+      bank.description === null
+        ? t("recall.host.bank_item", { id: bank.id })
+        : t("recall.host.bank_item_described", { id: bank.id, description: bank.description }),
+    ),
     "",
-    "用 read / grep / find 直接浏览原生资源树：",
+    t("recall.host.browse"),
     ...routes,
-    ...(hints.length === 0 ? [] : ["", "检索提示：", ...hints.map((hint) => `- ${hint}`)]),
+    ...(hints.length === 0 ? [] : ["", t("recall.host.hints"), ...hints.map((hint) => t("recall.host.hint_item", { hint }))]),
     "",
-    `只在发现会改变父代理下一步的紧急结论时，提前 write({ path: "agent://${parentAgentId}", content: "..." })。`,
-    "最终把核对过的报告（含 hindsight:// 门牌）作为原生任务结果返回一次，不要重复发送。",
+    t("recall.host.steer", { parentAgentId }),
+    t("recall.host.final_report"),
   ].join("\n");
 }
 
@@ -267,14 +271,14 @@ export async function launchRecallSubagent(
   signal: AbortSignal | undefined,
 ): Promise<{ agentId: string; jobId?: string }> {
   if (session.asyncJobManager === undefined) {
-    throw new DispatchFault("job_manager_unavailable", "当前会话没有原生后台任务管理器", true);
+    throw new DispatchFault("job_manager_unavailable", t("recall.host.fault.job_manager_unavailable"), true);
   }
   if (session.getPlanModeState()?.enabled === true) {
-    throw new DispatchFault("plan_mode", "计划模式不支持召回子代理", true);
+    throw new DispatchFault("plan_mode", t("recall.host.fault.plan_mode"), true);
   }
   const taskTool: AgentTool | undefined = session.getToolForEvalBridge("task") ?? session.getToolByName("task");
   if (taskTool === undefined) {
-    throw new DispatchFault("native_task_unavailable", "原生 task 工具不可用", true);
+    throw new DispatchFault("native_task_unavailable", t("recall.host.fault.native_task_unavailable"), true);
   }
 
   const callId = `hindsight-recall-${randomUUID()}`;
@@ -298,7 +302,7 @@ export async function launchRecallSubagent(
         name,
         agent: "task",
         task: buildRecallTaskPrompt(req, banks, ctx.agent.id, config.recallSearchHints, forked !== undefined),
-        solutionSpace: "bounded memory retrieval across configured Hindsight banks",
+        solutionSpace: t("recall.host.solution_space"),
         isolated: false,
         ...effort,
       },
@@ -309,7 +313,7 @@ export async function launchRecallSubagent(
     const agentId = details?.progress?.[0]?.id;
     if (result.isError === true || typeof agentId !== "string" || agentId.length === 0) {
       const text = result.content.map((part: { readonly type: string; readonly text?: string }) => (part.type === "text" ? part.text ?? "" : "")).join(" ").trim();
-      throw new DispatchFault("native_dispatch_uncertain", text || "未确认原生召回任务受理");
+      throw new DispatchFault("native_dispatch_uncertain", text || t("recall.host.fault.dispatch_uncertain"));
     }
     const jobId = details?.async?.type === "task" && typeof details.async.jobId === "string" && details.async.jobId.length > 0
       ? details.async.jobId

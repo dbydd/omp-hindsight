@@ -1,6 +1,6 @@
 {
   "name": "@dbydd/omp-hindsight",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "type": "module",
   "main": "./src/index.ts",
   "description": "Hindsight memory plugin for oh-my-pi (omp): virtual hindsight:// resource tree, direct-first typed tool, and native task-based memory recall.",
@@ -69,7 +69,8 @@
     "test:recall-triggers": "bun test tests/recall-triggers.test.ts",
     "test:url": "bun test tests/url-search.test.ts",
     "test:decision": "bun test tests/decision-paths.test.ts",
-    "test:offline": "bun test tests/config-modes.test.ts tests/direct-routing.test.ts tests/tool-modes.test.ts tests/recall-host.test.ts tests/recall-service.test.ts tests/recall-triggers.test.ts tests/url-search.test.ts tests/decision-paths.test.ts tests/core-foundation.test.ts tests/rank.test.ts tests/adapter-layer.test.ts tests/prompt-pack.test.ts",
+    "test:i18n": "bun test tests/i18n.test.ts",
+    "test:offline": "bun test tests/config-modes.test.ts tests/direct-routing.test.ts tests/tool-modes.test.ts tests/recall-host.test.ts tests/recall-service.test.ts tests/recall-triggers.test.ts tests/url-search.test.ts tests/decision-paths.test.ts tests/core-foundation.test.ts tests/rank.test.ts tests/adapter-layer.test.ts tests/prompt-pack.test.ts tests/i18n.test.ts",
     "test:container": "bun test tests/container-integration.test.ts",
     "test:judge": "bun test tests/decision-unit.test.ts",
     "test:judge:unit": "bun test tests/decision-unit.test.ts",

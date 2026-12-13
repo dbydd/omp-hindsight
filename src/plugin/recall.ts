@@ -10,6 +10,7 @@
 import type { CustomMessagePayload, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { RECALL_FENCE } from "../../ssot/spec.ts";
 import type { RecallOptions } from "../core/client.ts";
+import { t, withLocale } from "../core/i18n.ts";
 import type { ChoiceQuestion, ExecutionEnv, InjectionDecision, InjectionInput, JudgePort } from "../core/judge.ts";
 import { buildPath } from "../core/paths.ts";
 import type { PromptPack } from "../core/prompt-pack.ts";
@@ -289,13 +290,15 @@ export async function performAdaptiveRecall(
   judgePort: JudgePort,
   options: AdaptiveRecallOptions = {},
 ): Promise<CustomMessagePayload | undefined> {
-  const dispatch = await assembleRecall(runtime, query, options.banks ?? runtime.config.banks.filter((bank) => bank.recall.enabled), {
-    ...options,
-    trigger: "explicit",
-    judgePort,
-    programmatic: false,
+  return withLocale(runtime.locale, async () => {
+    const dispatch = await assembleRecall(runtime, query, options.banks ?? runtime.config.banks.filter((bank) => bank.recall.enabled), {
+      ...options,
+      trigger: "explicit",
+      judgePort,
+      programmatic: false,
+    });
+    return dispatch.message;
   });
-  return dispatch.message;
 }
 
 /** Shared inline entry point. The supplied request scope is authoritative and never expanded. */
@@ -305,29 +308,59 @@ export async function recallInline(
   req: RecallRequest,
   engine: "programmatic" | "judge",
 ): Promise<Extract<RecallDispatch, { kind: "inline" }>> {
-  if (!runtime.config.enabled || runtime.config.recallMode === "off") {
-    return { kind: "inline", engine, reached: [], failed: [], reason: "recall_disabled: 配置已关闭召回" };
-  }
-  if (req.signal?.aborted) return { kind: "inline", engine, reached: [], failed: [], reason: "aborted: 召回已取消" };
-  const query = req.query.trim().slice(0, Math.max(1, runtime.config.recallMaxQueryChars));
-  if (query.length === 0) return { kind: "inline", engine, reached: [], failed: [], reason: "missing_query: 检索问题为空" };
-  if (req.banks.length === 0 || req.banks.some((bank) => !bank.recall.enabled)) {
-    return { kind: "inline", engine, reached: [], failed: req.banks.map((bank) => bank.id), reason: "bank_disabled: 目标库不可召回" };
-  }
-  let judgePort: JudgePort | undefined;
-  if (engine === "judge") {
-    // Intentional lazy boundary: loading the legacy adapter initializes System One.
-    const { createLegacyJudgePort } = await import("./legacy-judge.ts");
-    judgePort = createLegacyJudgePort(ctx);
-  }
-  return assembleRecall(runtime, query, req.banks, {
-    trigger: req.trigger,
-    engine,
-    anchorId: req.anchorId,
-    signal: req.signal,
-    programmatic: engine === "programmatic",
-    judgePort,
-    env: { role: ctx.agent.name, isReadonly: runtime.readOnly },
+  return withLocale(runtime.locale, async (): Promise<Extract<RecallDispatch, { kind: "inline" }>> => {
+    if (!runtime.config.enabled || runtime.config.recallMode === "off") {
+      return {
+        kind: "inline",
+        engine,
+        reached: [],
+        failed: [],
+        reason: `recall_disabled: ${t("recall.reason.recall_disabled")}`,
+      };
+    }
+    if (req.signal?.aborted) {
+      return {
+        kind: "inline",
+        engine,
+        reached: [],
+        failed: [],
+        reason: `aborted: ${t("recall.reason.aborted")}`,
+      };
+    }
+    const query = req.query.trim().slice(0, Math.max(1, runtime.config.recallMaxQueryChars));
+    if (query.length === 0) {
+      return {
+        kind: "inline",
+        engine,
+        reached: [],
+        failed: [],
+        reason: `missing_query: ${t("recall.reason.missing_query")}`,
+      };
+    }
+    if (req.banks.length === 0 || req.banks.some((bank) => !bank.recall.enabled)) {
+      return {
+        kind: "inline",
+        engine,
+        reached: [],
+        failed: req.banks.map((bank) => bank.id),
+        reason: `bank_disabled: ${t("recall.reason.bank_disabled")}`,
+      };
+    }
+    let judgePort: JudgePort | undefined;
+    if (engine === "judge") {
+      // Intentional lazy boundary: loading the legacy adapter initializes System One.
+      const { createLegacyJudgePort } = await import("./legacy-judge.ts");
+      judgePort = createLegacyJudgePort(ctx);
+    }
+    return assembleRecall(runtime, query, req.banks, {
+      trigger: req.trigger,
+      engine,
+      anchorId: req.anchorId,
+      signal: req.signal,
+      programmatic: engine === "programmatic",
+      judgePort,
+      env: { role: ctx.agent.name, isReadonly: runtime.readOnly },
+    });
   });
 }
 
@@ -346,11 +379,27 @@ async function assembleRecall(
   options: AssembleRecallOptions,
 ): Promise<Extract<RecallDispatch, { kind: "inline" }>> {
   const engine = options.engine ?? "programmatic";
-  if (banks.length === 0) return { kind: "inline", engine, reached: [], failed: [], reason: "bank_disabled: 没有可召回库" };
+  if (banks.length === 0) {
+    return {
+      kind: "inline",
+      engine,
+      reached: [],
+      failed: [],
+      reason: `bank_disabled: ${t("recall.reason.no_bank")}`,
+    };
+  }
   try {
     const config = runtime.config;
     const trimmed = query.trim().slice(0, Math.max(1, config.recallMaxQueryChars));
-    if (trimmed.length === 0) return { kind: "inline", engine, reached: [], failed: [], reason: "missing_query: 检索问题为空" };
+    if (trimmed.length === 0) {
+      return {
+        kind: "inline",
+        engine,
+        reached: [],
+        failed: [],
+        reason: `missing_query: ${t("recall.reason.missing_query")}`,
+      };
+    }
 
     const sampled = (options.taskContext ?? "").trim();
     const context = sampled.length === 0 ? null : sampled;
@@ -373,7 +422,13 @@ async function assembleRecall(
     }
     if (reached.length === 0) {
       warn("hindsight.recall.no_bank_reached", { banks: banks.map((bank) => bank.id) });
-      return { kind: "inline", engine, reached, failed: banks.map((bank) => bank.id), reason: "all_banks_unavailable: 没有可用记忆库" };
+      return {
+        kind: "inline",
+        engine,
+        reached,
+        failed: banks.map((bank) => bank.id),
+        reason: `all_banks_unavailable: ${t("recall.reason.all_banks_unavailable")}`,
+      };
     }
 
     // 先剔掉本会话已经注入过的：判据里「模型已在用同一条」是推理，这里是事实。
@@ -412,7 +467,13 @@ async function assembleRecall(
 
     const pooled = [...chosen, ...antiPatterns];
     if (pooled.length === 0) {
-      return { kind: "inline", engine, reached, failed: [], reason: "no_matches: 没有符合锚点与预算的记忆" };
+      return {
+        kind: "inline",
+        engine,
+        reached,
+        failed: [],
+        reason: `no_matches: ${t("recall.reason.no_matches")}`,
+      };
     }
 
     // 召回之后还有一道关：这些候选该不该占用这一轮的上下文。重排解决的是「哪条最贴题」，
@@ -445,7 +506,13 @@ async function assembleRecall(
         candidates: pooled.length,
         confidence: injection.confidence,
       });
-      return { kind: "inline", engine, reached, failed: [], reason: `judge_suppressed: 注入判定未通过 (${injection.confidence})` };
+      return {
+        kind: "inline",
+        engine,
+        reached,
+        failed: [],
+        reason: `judge_suppressed: ${t("recall.reason.judge_suppressed", { confidence: injection.confidence })}`,
+      };
     }
 
     const facts: RecallFactDetail[] = pooled.map(toDetail);
@@ -478,7 +545,13 @@ async function assembleRecall(
     };
   } catch (error) {
     warn("hindsight.recall.failed", { error: error instanceof Error ? error.message : String(error) });
-    return { kind: "inline", engine, reached: [], failed: banks.map((bank) => bank.id), reason: `recall_failed: ${error instanceof Error ? error.message : String(error)}` };
+    return {
+      kind: "inline",
+      engine,
+      reached: [],
+      failed: banks.map((bank) => bank.id),
+      reason: `recall_failed: ${error instanceof Error ? error.message : String(error)}`,
+    };
   }
 }
 
@@ -598,9 +671,9 @@ async function rerank(
   );
 
   const answer = answers.candidate_rerank;
-  if (answer === undefined) throw new Error("judge 没有回答 candidate_rerank");
+  if (answer === undefined) throw new Error(t("recall.rerank.no_answer"));
   if (!Object.hasOwn(options, answer.choice)) {
-    throw new Error(`judge 答出了 candidate_rerank 选项集之外的 ${answer.choice}（INV-4）`);
+    throw new Error(t("recall.rerank.out_of_set", { choice: answer.choice }));
   }
 
   // 置信度低于歧义阈值时，说明重排模型犹豫不决，按 failure mode 回落到原始检索分数，绝不将候选集清空
@@ -675,7 +748,7 @@ function renderRecallContent(preamble: string, details: RecallMessageDetails): s
   if (trimmed.length > 0) lines.push(trimmed);
   lines.push(RECALL_FENCE.open);
   for (const fact of details.facts) {
-    const label = fact.antiPattern ? "anti-pattern · past failed attempt, do not retry" : (fact.type ?? "unknown");
+    const label = fact.antiPattern ? t("recall.render.anti_pattern") : (fact.type ?? t("recall.render.unknown"));
     lines.push(`- [${fact.bank}] (${label}) ${fact.text.replace(/\s+/g, " ").trim()}`);
     lines.push(`  evidence: ${fact.chunkPath ?? fact.path}`);
   }

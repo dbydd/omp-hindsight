@@ -37,6 +37,7 @@ import {
   type JudgePort,
   type UnresolvedReason,
 } from "./judge.ts";
+import { t } from "./i18n.ts";
 import { buildPath, matchPath } from "./paths.ts";
 import type { RetryQueue } from "./queue.ts";
 import {
@@ -104,7 +105,7 @@ export async function executeAction(
   client: HindsightHttpClient,
   options: ExecuteOptions = {},
 ): Promise<ActionOutcome> {
-  if (params === undefined) throw new Error(`动作 ${action} 缺少参数：必须先经 assembleSlots 物化`);
+  if (params === undefined) throw new Error(t("ops.missing_params", { action }));
   // assembleSlots 是参数的唯一生产者，动作与形状在它那里成对产生；这里把这
   // 一对断言回联合类型，之后 switch 就能按动作收窄到具体参数形状。
   const call = { action, params } as ActionCall;
@@ -180,7 +181,7 @@ async function runAction(
       await client.deleteDocument(bankId, call.params.documentId);
       return ok("document.delete", resourceBank, {
         paths: [buildPath(":bank/documents", { bank: resourceBank })],
-        content: `已成功删除文档 ${call.params.documentId}，其抽取出的记忆单元与分块已随之清除。`,
+        content: t("ops.document_deleted", { id: call.params.documentId }),
       });
 
     case "knowledge_base.tree":
@@ -242,10 +243,7 @@ async function runAction(
         ? await backingMentalModelId(client, bankId, call.params.nodeId)
         : null;
       if (call.params.refresh && mentalModelId === null) {
-        return hinted(
-          "not_found",
-          `节点 ${call.params.nodeId} 不是知识页（文件夹没有支撑它的心智模型），或不在这个知识库里，没有可刷新的正文。`,
-        );
+        return hinted("not_found", t("ops.page_refresh_not_found", { id: call.params.nodeId }));
       }
       const node = hasPatch ? await client.updateKnowledgeNode(bankId, call.params.nodeId, patch) : null;
       if (mentalModelId !== null) await client.refreshMentalModel(bankId, mentalModelId);
@@ -333,7 +331,7 @@ async function runAction(
       const operationId = call.params.operationId;
       const operation = await client.getOperation(bankId, operationId);
       if (operation.status === "not_found") {
-        return hinted("not_found", `没有找到任务 ${operationId}：id 可能拼错，或者任务行已经被清理。`);
+        return hinted("not_found", t("ops.operation_not_found", { id: operationId }));
       }
       if (operation.status === "completed") {
         return await undoCompletedOperation(client, bankId, resourceBank, operationId, operation.operation_type ?? "");
@@ -341,7 +339,7 @@ async function runAction(
       if (operation.status === "failed" || operation.status === "cancelled") {
         return hinted(
           "unresolved_intent",
-          `任务 ${operationId} 已经结束（${operation.status}），取消只对排队中或执行中的任务有效，没有可中止的工作。`,
+          t("ops.operation_finished", { id: operationId, status: operation.status }),
         );
       }
       let result;
@@ -357,19 +355,19 @@ async function runAction(
       if (!result.success) {
         return hinted(
           "unresolved_intent",
-          `任务 ${operationId} 没有取消成功：${result.message}。取消只中止还没跑完的工作；如果它已经完成，请先查任务状态确认，再按它写出的文档回滚。`,
+          t("ops.cancel_failed", { id: operationId, message: result.message }),
         );
       }
       return ok("operation.cancel", resourceBank, {
         paths: [buildPath(":bank/operations/:id", { bank: resourceBank, id: operationId })],
-        content: `已取消任务 ${operationId}；取消只中止还在排队或执行中的工作，已经写入库里的内容不受影响。`,
+        content: t("ops.cancelled", { id: operationId }),
       });
     }
 
     default: {
       // 适配层动作（read/meta）不该进入 HTTP 执行器；走到这里说明派发层排错了。
       const unhandled: never = call;
-      throw new Error(`executeAction 不处理适配层动作 ${JSON.stringify(unhandled)}`);
+      throw new Error(t("ops.unhandled_adapter", { action: JSON.stringify(unhandled) }));
     }
   }
 }
@@ -389,14 +387,17 @@ async function undoCompletedOperation(
   if (!operationType.includes("retain")) {
     return hinted(
       "unresolved_intent",
-      `任务 ${operationId} 已经完成（${operationType.length === 0 ? "类型未知" : operationType}），取消不能回滚它；这类任务没有可按文档删除的写入产物。`,
+      t("ops.undo_not_retain", {
+        id: operationId,
+        type: operationType.length === 0 ? t("ops.unknown_type") : operationType,
+      }),
     );
   }
   const documentIds = await client.operationDocumentIds(bankId, operationId);
   if (documentIds.length === 0) {
     return hinted(
       "unresolved_intent",
-      `任务 ${operationId} 已经完成，取消接口不会回滚已完成的任务，而它没有留下可归属的文档 id。请打开 hindsight://${resourceBank}/documents 找到它写入的文档，或按文档 id 逐个删除。`,
+      t("ops.undo_no_documents", { id: operationId, bank: resourceBank }),
     );
   }
   const deleted: string[] = [];
@@ -417,13 +418,18 @@ async function undoCompletedOperation(
   if (deleted.length === 0) {
     return hinted(
       "not_found",
-      `任务 ${operationId} 写出的文档（${missing.join(", ")}）都已经不在库里，没有需要删除的内容。`,
+      t("ops.undo_all_missing", { id: operationId, documents: missing.join(", ") }),
     );
   }
-  const rest = missing.length === 0 ? "" : `另有 ${missing.join(", ")} 已经不在库里。`;
+  const rest =
+    missing.length === 0 ? "" : t("ops.undo_some_missing", { documents: missing.join(", ") });
   return ok("operation.cancel", resourceBank, {
     paths: [buildPath(":bank/documents", { bank: resourceBank })],
-    content: `任务 ${operationId} 已经完成，取消不能回滚它，改为删除它写出的文档：${deleted.join(", ")}。文档抽出的记忆单元随文档一起删除。${rest}`,
+    content: t("ops.undo_deleted", {
+      id: operationId,
+      documents: deleted.join(", "),
+      rest,
+    }),
   });
 }
 
@@ -469,20 +475,23 @@ async function failure(
         const entry = await queue.enqueue(bankId, retainItem(call.params), { lastError: error.message });
         return hinted(
           "offline_queued",
-          `远端 Hindsight 不可达，内容已写入本地队列 ${queue.pendingPath}/${entry.id}.json：${error.message}`,
+          t("ops.offline_queued", {
+            path: `${queue.pendingPath}/${entry.id}.json`,
+            message: error.message,
+          }),
         );
       } catch (queueError) {
         return hinted(
           "offline_queued",
-          `远端 Hindsight 不可达，本地入队也失败，内容没有暂存：${messageOf(queueError)}`,
+          t("ops.offline_queue_failed", { message: messageOf(queueError) }),
         );
       }
     }
-    return hinted("offline_queued", `远端 Hindsight 不可达，本次没有提交：${error.message}`);
+    return hinted("offline_queued", t("ops.offline_not_submitted", { message: error.message }));
   }
   if (error instanceof HindsightRequestError) {
     if (error.statusCode === 404) return hinted("not_found", error.message);
-    return hinted("unresolved_intent", `Hindsight 拒绝了这次请求：${error.message}`);
+    return hinted("unresolved_intent", t("ops.request_rejected", { message: error.message }));
   }
   throw error;
 }
@@ -570,11 +579,7 @@ export async function executeToolInput(
     case "legacy": {
       if (judgePort === undefined) {
         return hintOutcome(
-          hintFor(
-            "unresolved_intent",
-            "legacy 判定未装配：自然语言意图需要 judge 端口；显式 action 不需要它。",
-            '{"action":"recall","query":"<要查的问题>"}',
-          ),
+          hintFor("unresolved_intent", t("ops.legacy_not_wired"), t("ops.suggest.recall")),
         );
       }
       return await executeLegacy(plan.input, config, client, judgePort, env, ports, plan.policy);
@@ -587,7 +592,7 @@ function stalePlanHint(plan: ToolPlan, policy: ToolPlanningPolicy): HeuristicHin
   if (plan.generation !== policy.generation) {
     return hintFor(
       "policy_changed",
-      `计划是在配置代际 ${plan.generation} 下生成的，当前代际是 ${policy.generation}；旧审批不能复用到新策略上。`,
+      t("ops.stale_generation", { plan: plan.generation, current: policy.generation }),
       '{"action":"meta.status"}',
     );
   }
@@ -596,7 +601,7 @@ function stalePlanHint(plan: ToolPlan, policy: ToolPlanningPolicy): HeuristicHin
     if (!alive) {
       return hintFor(
         "policy_changed",
-        `计划目标库 ${plan.bank.id} 已不在当前策略里；请在当前配置下重新发起这次调用。`,
+        t("ops.stale_bank", { bank: plan.bank.id }),
         '{"action":"meta.banks"}',
       );
     }
@@ -619,8 +624,8 @@ async function executeDirect(
     return hintOutcome(
       hintFor(
         "readonly_subagent_guard",
-        `${plan.action} 是写操作，当前会话处于只读子代理环境。`,
-        "把结论与目标库交回 main 会话，由它发起这次写入。",
+        t("ops.readonly_write", { action: plan.action }),
+        t("ops.suggest.hand_back"),
       ),
     );
   }
@@ -633,7 +638,7 @@ async function executeDirect(
 
   if (isAdapterAction(plan.action)) {
     if (ports.dispatch === undefined) {
-      throw new Error(`动作 ${plan.action} 必须由适配层派发：请通过 ToolPorts.dispatch 注入资源视图。`);
+      throw new Error(t("ops.dispatch_required", { action: plan.action }));
     }
     const outcome = await ports.dispatch(plan);
     return outcome.status === "ok" ? { status: "ok", actions: [outcome], failures: [] } : hintOutcome(outcome.hint);
@@ -647,12 +652,21 @@ async function executeDirect(
   if (assembly.status === "incomplete") {
     const scenario = assembly.hintScenario ?? "unresolved_intent";
     return hintOutcome(
-      hintFor(scenario, `${plan.action}：缺少 ${assembly.missing.join("、")}。${assembly.reason}`),
+      hintFor(
+        scenario,
+        t("ops.missing_slots", {
+          action: plan.action,
+          missing: assembly.missing.join(t("ops.list_separator")),
+          reason: assembly.reason,
+        }),
+      ),
     );
   }
 
   // 到这里 action 必然是引擎动作：read/meta 已经在上面的适配层分支派发。
-  if (!isEngineAction(plan.action)) throw new Error(`动作 ${plan.action} 没有对应的执行层分支`);
+  if (!isEngineAction(plan.action)) {
+    throw new Error(t("ops.unhandled_action", { action: plan.action }));
+  }
   const outcome = await executeAction(plan.action, plan.bank?.bankId ?? "", assembly.params, client, {
     resourceBank: plan.bank?.id,
     queue: ports.queue,
@@ -667,18 +681,18 @@ async function executeDirectRecall(
 ): Promise<ToolOutcome> {
   if (plan.policy.recallMode === "off") {
     return hintOutcome(
-      hintFor("recall_disabled", "recallMode=off：工具召回与所有自动检索都已关闭；显式 reflect 仍可用。", '{"action":"reflect","target":"<bank>","query":"<问题>"}'),
+      hintFor("recall_disabled", t("direct.recall_mode_off"), t("direct.suggest.reflect")),
     );
   }
   const query = directSlotFields(plan.input).query?.trim() ?? "";
   if (query.length === 0) {
     return hintOutcome(
-      hintFor("unresolved_intent", "missing_query: 召回需要一个非空查询词。", '{"action":"recall","query":"<要查的问题>"}'),
+      hintFor("unresolved_intent", t("ops.missing_query"), t("ops.suggest.recall")),
     );
   }
   if (plan.banks.length === 0) {
     return hintOutcome(
-      hintFor("recall_disabled", "没有可召回的库：召回不会隐式启用被关闭的库。", "在配置里打开要召回的库的 recall.enabled。"),
+      hintFor("recall_disabled", t("ops.no_recall_banks"), t("ops.suggest.enable_recall")),
     );
   }
 
@@ -692,8 +706,14 @@ async function executeDirectRecall(
     return hintOutcome(
       hintFor(
         "ambiguous_target",
-        `召回匹配到 ${plan.banks.length} 个库（${plan.banks.map((bank) => bank.id).join(", ")}），但当前没有召回协调器；standalone 只能对单个库发 HTTP recall。`,
-        `{"action":"recall","target":"${plan.banks[0]?.id ?? "<bank>"}","query":"${query}"}`,
+        t("ops.standalone_multi_bank", {
+          count: plan.banks.length,
+          banks: plan.banks.map((bank) => bank.id).join(", "),
+        }),
+        t("ops.suggest.recall_bank", {
+          bank: plan.banks[0]?.id ?? "<bank>",
+          query,
+        }),
       ),
     );
   }
@@ -733,7 +753,7 @@ async function executeLegacy(
   const actions: ActionSuccess[] = [];
   const failures: StepFailure[] = [];
   for (const [index, step] of steps.entries()) {
-    const label = `第 ${index + 1} 步「${step.command}」`;
+    const label = t("ops.step_label", { index: index + 1, command: step.command });
     const fail = (guidance: HeuristicHint): void => {
       failures.push({
         index: index + 1,
@@ -746,14 +766,22 @@ async function executeLegacy(
 
     const decision = await decideAction(step, config.banks, env, judgePort, ports.judgeOverrides, limits);
     if (decision.status === "unresolved") {
-      fail(hintFor(decision.reason, `${label}：${describeUnresolved(decision.reason, config.banks)}`));
+      fail(
+        hintFor(
+          decision.reason,
+          t("ops.step_diagnosis", {
+            label,
+            reason: describeUnresolved(decision.reason, config.banks),
+          }),
+        ),
+      );
       continue;
     }
     if (env.isReadonly && isWriteAction(decision.action)) {
       fail(
         hintFor(
           "readonly_subagent_guard",
-          `${label} 是写操作 ${decision.action}，当前会话处于只读子代理环境。`,
+          t("ops.step_readonly_write", { label, action: decision.action }),
         ),
       );
       continue;
@@ -761,7 +789,7 @@ async function executeLegacy(
 
     const bank = decision.bank === null ? undefined : config.banks.find((candidate) => candidate.id === decision.bank);
     if (decision.bank !== null && bank === undefined) {
-      fail(hintFor("ambiguous_bank", `${label}：判定的库 ${decision.bank} 不在当前配置里。`));
+      fail(hintFor("ambiguous_bank", t("ops.step_unknown_bank", { label, bank: decision.bank })));
       continue;
     }
     const explicitTarget = bank !== undefined && callerBank !== null && callerBank === bank.id;
@@ -787,7 +815,16 @@ async function executeLegacy(
       if (operationId !== null) assembly = { status: "ready", params: { operationId } };
     }
     if (assembly.status === "incomplete") {
-      fail(hintFor("unresolved_intent", `${label}：缺少 ${assembly.missing.join("、")}。${assembly.reason}`));
+      fail(
+        hintFor(
+          "unresolved_intent",
+          t("ops.step_missing_slots", {
+            label,
+            missing: assembly.missing.join(t("ops.list_separator")),
+            reason: assembly.reason,
+          }),
+        ),
+      );
       continue;
     }
 
@@ -830,11 +867,11 @@ async function runLegacyStep(
 ): Promise<ActionOutcome> {
   if (action === "recall") {
     if (policy.recallMode === "off") {
-      return hinted("recall_disabled", "recallMode=off：判定出的召回也被关闭，不会改走任何其它引擎。");
+      return hinted("recall_disabled", t("ops.legacy_recall_off"));
     }
     const query = recallQueryOf(params);
-    if (query === null) return hinted("unresolved_intent", "召回缺少非空查询词。");
-    if (bank === undefined) return hinted("ambiguous_bank", "召回没有确定目标库。");
+    if (query === null) return hinted("unresolved_intent", t("ops.legacy_recall_no_query"));
+    if (bank === undefined) return hinted("ambiguous_bank", t("ops.legacy_recall_no_bank"));
     if (ports.onRecall !== undefined) return await ports.onRecall(query, [bank], explicitTarget);
   }
   return await executeAction(action, bank?.bankId ?? "", params, client, {
@@ -890,10 +927,10 @@ function describeUnresolved(reason: UnresolvedReason, banks: readonly BankConfig
   if (reason === "ambiguous_bank") {
     const ids = banks.map((bank) => bank.id);
     return ids.length === 0
-      ? "No memory bank is configured. Register one under `banks` in the plugin configuration first."
-      : `Cannot determine which memory bank this operation should target. Configured banks: ${ids.join(", ")}.`;
+      ? t("ops.no_banks_configured")
+      : t("ops.bank_target_ambiguous", { banks: ids.join(", ") });
   }
-  return "Cannot determine a specific operation from the instruction. Please provide a clear action verb and target.";
+  return t("ops.unresolved_intent");
 }
 
 // ─────────────────────────────────────────────────────────────

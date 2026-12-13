@@ -12,6 +12,7 @@
 import type { ContentBlock } from "@vectorize-io/hindsight-client";
 import type { DecomposedStep } from "./decomposer.ts";
 import type { EngineActionId } from "./direct.ts";
+import { t, type MessageKey } from "./i18n.ts";
 import { matchPath } from "./paths.ts";
 import { buildRetainPayloadFromStep, buildTypedRetainPayload, isBlankRetainPayload } from "./payload.ts";
 import type { BankConfig, HindsightToolInput, ObservationScopes, RetainPayloadKind, ToolActionId } from "./types.ts";
@@ -267,7 +268,7 @@ export async function assembleSlots(
       if (query === null) {
         return incomplete(
           ["query"],
-          "裸 recall 没有查询词：请给出要查的关键词或问题，否则只会拿回一次与问题无关的全域宽召回",
+          t("slots.recall_missing_query"),
         );
       }
       return ready({ query, maxTokens: bank?.recall.maxTokens ?? null });
@@ -313,7 +314,7 @@ export async function assembleSlots(
     case "operation.get":
     case "operation.cancel": {
       const operation = await idFromTargetOrCommand(target?.params.id, extractionPort, step.command, {
-        operation_id: "异步操作 id",
+        operation_id: t("slots.schema.operation_id"),
       }, "operation_id");
       return operation.status === "incomplete" ? operation : ready({ operationId: operation.id });
     }
@@ -321,7 +322,7 @@ export async function assembleSlots(
     default: {
       // 适配层动作（read/meta）没有 HTTP 槽位；走到这里说明调用方排错了派发层。
       const unhandled: never = action;
-      throw new Error(`assembleSlots 不处理适配层动作 ${String(unhandled)}`);
+      throw new Error(t("slots.unhandled_adapter_action", { action: String(unhandled) }));
     }
   }
 }
@@ -396,7 +397,7 @@ export async function assembleDirectSlots(
     case "recall": {
       const query = readString(fields.query);
       if (query === null) {
-        return incomplete(["query"], "显式 recall 需要非空 query", "unresolved_intent");
+        return incomplete(["query"], t("slots.direct.recall_query"), "unresolved_intent");
       }
       return ready({ query, maxTokens: bank?.recall.maxTokens ?? null });
     }
@@ -405,7 +406,7 @@ export async function assembleDirectSlots(
     case "knowledge_base.search": {
       const query = readString(fields.query);
       return query === null
-        ? incomplete(["query"], `显式 ${action} 需要非空 query`, "unresolved_intent")
+        ? incomplete(["query"], t("slots.direct.search_query", { action }), "unresolved_intent")
         : ready({ query });
     }
 
@@ -415,7 +416,7 @@ export async function assembleDirectSlots(
     case "document.delete": {
       const documentId = readString(fields.id) ?? readString(target?.params.doc);
       return documentId === null
-        ? incomplete(["document_id"], "没有给出要删除的文档 id", "ambiguous_target")
+        ? incomplete(["document_id"], t("slots.direct.delete_document_id"), "ambiguous_target")
         : ready({ documentId });
     }
 
@@ -426,11 +427,15 @@ export async function assembleDirectSlots(
     }
 
     case "knowledge_base.page_create": {
-      if (bank === null) return incomplete(["bank"], "没有确定的知识库", "ambiguous_bank");
+      if (bank === null) return incomplete(["bank"], t("slots.direct.no_bank"), "ambiguous_bank");
       const name = readString(fields.name);
       const sourceQuery = readString(fields.sourceQuery);
       if (name === null || sourceQuery === null) {
-        return incomplete(["name", "sourceQuery"], "创建知识页需要 name 与 sourceQuery", "unresolved_intent");
+        return incomplete(
+          ["name", "sourceQuery"],
+          t("slots.direct.page_create_fields"),
+          "unresolved_intent",
+        );
       }
       return ready({
         name,
@@ -457,7 +462,7 @@ export async function assembleDirectSlots(
     case "knowledge_base.folder_create": {
       const name = readString(fields.name);
       return name === null
-        ? incomplete(["name"], "创建文件夹需要 name", "unresolved_intent")
+        ? incomplete(["name"], t("slots.direct.folder_name"), "unresolved_intent")
         : ready({ name, parentId: fields.parentId === undefined ? null : fields.parentId });
     }
 
@@ -469,11 +474,15 @@ export async function assembleDirectSlots(
     }
 
     case "mental_model.create": {
-      if (bank === null) return incomplete(["bank"], "没有确定的知识库", "ambiguous_bank");
+      if (bank === null) return incomplete(["bank"], t("slots.direct.no_bank"), "ambiguous_bank");
       const name = readString(fields.name);
       const sourceQuery = readString(fields.sourceQuery);
       if (name === null || sourceQuery === null) {
-        return incomplete(["name", "sourceQuery"], "创建心智模型需要 name 与 sourceQuery", "unresolved_intent");
+        return incomplete(
+          ["name", "sourceQuery"],
+          t("slots.direct.model_create_fields"),
+          "unresolved_intent",
+        );
       }
       return ready({ name, sourceQuery, tags: fields.tags === undefined ? [] : [...fields.tags] });
     }
@@ -482,14 +491,14 @@ export async function assembleDirectSlots(
     case "operation.cancel": {
       const operationId = readString(fields.id) ?? readString(target?.params.id);
       return operationId === null
-        ? incomplete(["operation_id"], `显式 ${action} 需要操作 id`, "ambiguous_target")
+        ? incomplete(["operation_id"], t("slots.direct.operation_id", { action }), "ambiguous_target")
         : ready({ operationId });
     }
 
     case "read": {
       const raw = options.target === null ? null : readString(options.target);
       return raw === null
-        ? incomplete(["target"], "read 需要一个已登记的资源门牌", "ambiguous_target")
+        ? incomplete(["target"], t("slots.direct.read_target"), "ambiguous_target")
         : ready({ target: raw });
     }
 
@@ -508,15 +517,11 @@ async function directRetainSlots(
   bank: BankConfig | null,
   payloadLoader: PayloadLoader | undefined,
 ): Promise<SlotAssembly> {
-  if (bank === null) return incomplete(["bank"], "没有确定可写入的记忆库", "ambiguous_bank");
+  if (bank === null) return incomplete(["bank"], t("slots.retain.no_bank"), "ambiguous_bank");
   const hasContent = fields.content !== undefined;
   const hasFile = fields.file !== undefined;
   if (hasContent === hasFile) {
-    return incomplete(
-      ["content"],
-      "显式 retain 的 content 与 file 必须恰好给一个：两个都给或都不给都不是一次确定的写入",
-      "unresolved_intent",
-    );
+    return incomplete(["content"], t("slots.retain.xor"), "unresolved_intent");
   }
 
   const step: DecomposedStep = {
@@ -531,14 +536,10 @@ async function directRetainSlots(
       : await payloadLoader(step, bank);
   if (payload.status === "incomplete") return payload;
   if (isBlankRetainPayload(payload.content)) {
-    return incomplete(["content"], "retain 的正文为空：空写入只会生成 0 单元的脏文档", "unresolved_intent");
+    return incomplete(["content"], t("slots.retain.blank"), "unresolved_intent");
   }
   if (isRetainScaffold(payload.content, bank)) {
-    return incomplete(
-      ["content"],
-      "这段正文只是操作话术（如「把这篇论文收进 vault」），不是要沉淀的内容；请把真正的正文放进 content 或用 file 指向本地文件",
-      "unresolved_intent",
-    );
+    return incomplete(["content"], t("slots.retain.scaffold"), "unresolved_intent");
   }
 
   let tags = [...bank.retain.constantTags];
@@ -561,7 +562,12 @@ async function loadTypedPayload(fields: DirectSlotFields, bank: BankConfig): Pro
   try {
     const payload = await buildTypedRetainPayload({ content: fields.content, file: fields.file }, bank.id);
     if (payload === null) {
-      return { status: "incomplete", missing: ["content"], reason: "没有正文来源", hintScenario: "unresolved_intent" };
+      return {
+        status: "incomplete",
+        missing: ["content"],
+        reason: t("slots.no_payload_source"),
+        hintScenario: "unresolved_intent",
+      };
     }
     return { status: "ok", content: payload.content, payloadKind: payload.payloadKind };
   } catch (error) {
@@ -595,7 +601,12 @@ async function directEntityId(
       return {
         status: "incomplete",
         missing: ["id", "lookupName"],
-        reason: `id「${fromId}」与名称「${lookup}」解析出的「${resolved.id}」不是同一个${spec.label}`,
+        reason: t("slots.entity.id_conflict", {
+          id: fromId,
+          name: lookup,
+          resolved: resolved.id,
+          label: t(spec.label),
+        }),
         hintScenario: "ambiguous_target",
       };
     }
@@ -609,7 +620,7 @@ async function directEntityId(
   return {
     status: "incomplete",
     missing: [spec.slot],
-    reason: `没有给出 ${spec.label} id，也没有点名唯一名称`,
+    reason: t("slots.entity.missing_id", { label: t(spec.label) }),
     hintScenario: "ambiguous_target",
   };
 }
@@ -624,7 +635,11 @@ async function resolveLookup(
     return {
       status: "incomplete",
       missing: [spec.slot],
-      reason: `给了${spec.label}名称「${lookup}」，但当前没有按名称解析的通道；请改给 ${spec.slot} 或 target 门牌`,
+      reason: t("slots.entity.no_lookup", {
+        label: t(spec.label),
+        name: lookup,
+        slot: spec.slot,
+      }),
       hintScenario: "unresolved_intent",
     };
   }
@@ -636,7 +651,7 @@ async function resolveLookup(
     return {
       status: "incomplete",
       missing: [spec.slot],
-      reason: `没有找到名为「${lookup}」的${spec.label}`,
+      reason: t("slots.entity.not_found", { name: lookup, label: t(spec.label) }),
       hintScenario: "not_found",
     };
   }
@@ -710,17 +725,14 @@ async function retainSlots(
   bank: BankConfig | undefined,
   payloadLoader: PayloadLoader,
 ): Promise<SlotAssembly> {
-  if (bank === undefined) return incomplete(["bank"], "没有可写入的记忆库配置");
+  if (bank === undefined) return incomplete(["bank"], t("slots.retain.no_bank_config"));
 
   const payload = await payloadLoader(step, bank);
   if (payload.status === "incomplete") return payload;
 
   const content = await retainedContent(payload, step, extractionPort, bank);
   if (content === null) {
-    return incomplete(
-      ["content"],
-      "这次 retain 没有任何可沉淀的正文：请用 content 传正文，或用 file 指向本地文件；空 retain 只会生成 0 单元的脏文档",
-    );
+    return incomplete(["content"], t("slots.retain.no_content"));
   }
 
   // 标签聚合：constantTags 为底座，frontmatter 与指令里显式写出的 kind:* / project:* 逐层并入
@@ -756,7 +768,7 @@ async function retainedContent(
   // 空载荷且确实没有文件或正文：最后让提取器从指令里切一段结论，切不出来就报缺正文。
   if (step.file !== null || step.payload !== null) return null;
   const extracted = await extract(extractionPort, step.command, {
-    content: "指令里真正要沉淀的那段结论原文",
+    content: t("slots.schema.content"),
   });
   const fallback = readString(extracted.content);
   if (fallback === null || isRetainScaffold(fallback, bank)) return null;
@@ -817,32 +829,32 @@ interface EntitySpec {
   readonly kind: "page" | "model";
   /** 提取器里的 id 槽位名。 */
   readonly slot: string;
-  readonly label: string;
-  readonly idHint: string;
+  readonly label: MessageKey;
+  readonly idHint: MessageKey;
   readonly patterns: readonly RegExp[];
 }
 
 const PAGE_ENTITY: EntitySpec = {
   kind: "page",
   slot: "page_id",
-  label: "知识页",
-  idHint: "知识页 id（target 路径里的一段，或页面自身给出的 id）",
+  label: "slots.entity.page_label",
+  idHint: "slots.entity.page_id_hint",
   patterns: PAGE_NAME_PATTERNS,
 };
 
 const UPDATE_NODE_ENTITY: EntitySpec = {
   kind: "page",
   slot: "node_id",
-  label: "知识页",
-  idHint: "要被更新的知识页或文件夹 id（target 路径里的一段）",
+  label: "slots.entity.page_label",
+  idHint: "slots.entity.update_node_id_hint",
   patterns: PAGE_NAME_PATTERNS,
 };
 
 const MODEL_ENTITY: EntitySpec = {
   kind: "model",
   slot: "mental_model_id",
-  label: "心智模型",
-  idHint: "心智模型 id（target 路径里的一段，或模型自身给出的 id）",
+  label: "slots.entity.model_label",
+  idHint: "slots.entity.model_id_hint",
   patterns: MODEL_NAME_PATTERNS,
 };
 
@@ -855,8 +867,8 @@ async function entityIdFor(
   nameLookup: NameLookupPort | undefined,
 ): Promise<IdResolution> {
   const extracted = await extract(extractionPort, step.command, {
-    [spec.slot]: spec.idHint,
-    name: `用户点名的${spec.label}名称（给了 id 就不用给名称）`,
+    [spec.slot]: t(spec.idHint),
+    name: t("slots.schema.entity_name", { label: t(spec.label) }),
   });
   return await resolveEntityId(step, target, spec, extracted, bank, nameLookup);
 }
@@ -880,7 +892,7 @@ async function resolveEntityId(
     return {
       status: "incomplete",
       missing: [spec.slot],
-      reason: `没有给出 ${spec.label} id，也没有点名${spec.label}名称；可用 target 指定虚拟路径，或说出唯一名称`,
+      reason: t("slots.entity.missing_id_name", { label: t(spec.label) }),
     };
   }
   return await resolveByName(name, spec, bank, nameLookup);
@@ -896,7 +908,11 @@ async function resolveByName(
     return {
       status: "incomplete",
       missing: [spec.slot],
-      reason: `用户给的是${spec.label}名称「${name}」，但当前没有按名称解析的通道；请改给 ${spec.slot}，或用 target 指定虚拟路径`,
+      reason: t("slots.entity.no_lookup_target", {
+        label: t(spec.label),
+        name,
+        slot: spec.slot,
+      }),
     };
   }
   const id =
@@ -907,7 +923,11 @@ async function resolveByName(
     return {
       status: "incomplete",
       missing: [spec.slot],
-      reason: `没有找到名为「${name}」的${spec.label}；请先列出清单确认唯一名称，或直接给 ${spec.slot}`,
+      reason: t("slots.entity.not_found_target", {
+        name,
+        label: t(spec.label),
+        slot: spec.slot,
+      }),
     };
   }
   return { status: "ok", id };
@@ -937,7 +957,7 @@ async function documentIdFor(
   if (fromTarget !== undefined && fromTarget.length > 0) return { status: "ok", id: fromTarget };
 
   const extracted = await extract(extractionPort, step.command, {
-    document_id: "要读或要删的那份已入库文档 id（文档门牌里的一段）",
+    document_id: t("slots.schema.document_id"),
   });
   const fromExtraction = readString(extracted.document_id);
   if (fromExtraction !== null) return { status: "ok", id: fromExtraction };
@@ -948,9 +968,7 @@ async function documentIdFor(
   return {
     status: "incomplete",
     missing: ["document_id"],
-    reason:
-      "没有给出文档 id，也没有点名是哪一份文档；可用 target: hindsight://<bank>/documents/<文档 id> 指定，" +
-      "或先读 hindsight://<bank>/documents 找到它",
+    reason: t("slots.document.missing"),
   };
 }
 
@@ -982,10 +1000,10 @@ async function pageCreateSlots(
 
   if (name === null) {
     const extracted = await extract(extractionPort, step.command, {
-      name: "知识页标题（简短名词短语，不要整句指令）",
-      source_query: "重建这篇知识页要回答的问题",
-      parent_id: "父文件夹 id（没有就给空）",
-      tags: "限定页面取材范围的标签",
+      name: t("slots.schema.page_name"),
+      source_query: t("slots.schema.page_source_query"),
+      parent_id: t("slots.schema.parent_id"),
+      tags: t("slots.schema.page_tags"),
     });
     name = readString(extracted.name) ?? nameFromCommand(step.command, KNOWLEDGE_PAGE_NAME_PATTERNS);
     sourceQuery = readString(extracted.source_query) ?? sourceQuery;
@@ -994,10 +1012,7 @@ async function pageCreateSlots(
   }
 
   if (name === null) {
-    return incomplete(
-      ["name"],
-      "没有给出知识页名称（可用 target: hindsight://<bank>/knowledge-base/pages/<页面 id> 指定）",
-    );
+    return incomplete(["name"], t("slots.page_name_missing"));
   }
   return ready({ name, sourceQuery, parentId, tags });
 }
@@ -1031,12 +1046,12 @@ async function pageUpdateSlots(
   const refresh = PAGE_REFRESH.test(step.command);
 
   const extracted = await extract(extractionPort, step.command, {
-    node_id: "要被更新的知识页或文件夹 id",
-    name: "用户点名的知识页名称（不是要改成的新名字）",
-    new_name: "更新后的标题",
-    source_query: "新的取材问题",
-    parent_id: "新的父文件夹 id",
-    tags: "新的标签集合",
+    node_id: t("slots.schema.update_node_id"),
+    name: t("slots.schema.update_page_name"),
+    new_name: t("slots.schema.new_name"),
+    source_query: t("slots.schema.new_source_query"),
+    parent_id: t("slots.schema.new_parent_id"),
+    tags: t("slots.schema.new_tags"),
   });
 
   const node = await resolveEntityId(step, target, UPDATE_NODE_ENTITY, extracted, bank, nameLookup);
@@ -1049,10 +1064,7 @@ async function pageUpdateSlots(
   const tags = readStringArray(extracted.tags);
 
   if (name === null && sourceQuery === null && parentId === undefined && tags === null && !refresh) {
-    return incomplete(
-      ["patch"],
-      "没有给出任何要更新的字段（标题、取材问题、归属、标签），也没有构建/刷新指令",
-    );
+    return incomplete(["patch"], t("slots.page_patch_missing"));
   }
   return ready({ nodeId: node.id, name, sourceQuery, parentId, tags, refresh });
 }
@@ -1062,11 +1074,11 @@ async function folderCreateSlots(
   extractionPort: SlotExtractionPort | undefined,
 ): Promise<SlotAssembly> {
   const extracted = await extract(extractionPort, step.command, {
-    name: "文件夹名称",
-    parent_id: "父文件夹 id（没有就给空）",
+    name: t("slots.schema.folder_name"),
+    parent_id: t("slots.schema.parent_id"),
   });
   const name = readString(extracted.name);
-  if (name === null) return incomplete(["name"], "没有给出文件夹名称");
+  if (name === null) return incomplete(["name"], t("slots.folder_name_missing"));
   return ready({ name, parentId: readString(extracted.parent_id) });
 }
 
@@ -1082,9 +1094,9 @@ async function mentalModelCreateSlots(
 
   if (name === null) {
     const extracted = await extract(extractionPort, step.command, {
-      name: "心智模型名称（简短名词短语）",
-      source_query: "这个模型要长期回答的问题",
-      tags: "限定模型取材范围的标签",
+      name: t("slots.schema.model_name"),
+      source_query: t("slots.schema.model_source_query"),
+      tags: t("slots.schema.model_tags"),
     });
     name = readString(extracted.name) ?? nameFromCommand(step.command, MENTAL_MODEL_NAME_PATTERNS);
     sourceQuery = readString(extracted.source_query) ?? sourceQuery;
@@ -1092,10 +1104,7 @@ async function mentalModelCreateSlots(
   }
 
   if (name === null) {
-    return incomplete(
-      ["name"],
-      "没有给出心智模型名称（可用 target: hindsight://<bank>/mental-models/<模型 id> 指定）",
-    );
+    return incomplete(["name"], t("slots.model_name_missing"));
   }
   return ready({ name, sourceQuery, tags });
 }
@@ -1118,11 +1127,17 @@ async function idFromTargetOrCommand(
 ): Promise<IdResolution> {
   if (fromTarget !== undefined && fromTarget.length > 0) return { status: "ok", id: fromTarget };
   if (extractionPort === undefined) {
-    return { status: "incomplete", missing: [slot], reason: `没有给出 ${slot}（可用 target 指定虚拟路径）` };
+    return {
+      status: "incomplete",
+      missing: [slot],
+      reason: t("slots.id_missing_with_target", { slot }),
+    };
   }
   const extracted = await extract(extractionPort, command, schema);
   const value = readString(extracted[slot]);
-  if (value === null) return { status: "incomplete", missing: [slot], reason: `没有给出 ${slot}` };
+  if (value === null) {
+    return { status: "incomplete", missing: [slot], reason: t("slots.id_missing", { slot }) };
+  }
   return { status: "ok", id: value };
 }
 

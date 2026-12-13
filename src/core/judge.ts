@@ -17,6 +17,7 @@ import {
 } from "../../ssot/spec.ts";
 import type { DecomposedStep } from "./decomposer.ts";
 import { bankAllowsWrite, implicitWriteBanks, isWriteAction, type EngineActionId } from "./direct.ts";
+import { t } from "./i18n.ts";
 import { matchPath } from "./paths.ts";
 import { getBuiltinPromptPack } from "./prompt-pack.ts";
 import type { BankConfig, JsonValue, JudgeDecision } from "./types.ts";
@@ -157,7 +158,7 @@ export const QUESTION_COPY: Readonly<Record<JudgeQuestionId, QuestionCopy>> = ge
 
 function questionSpec(questionId: JudgeQuestionId) {
   const spec = JUDGE_QUESTIONS.find((candidate) => candidate.id === questionId);
-  if (spec === undefined) throw new Error(`JUDGE_QUESTIONS 未登记题目 ${questionId}`);
+  if (spec === undefined) throw new Error(t("judge.unknown_question", { question: questionId }));
   return spec;
 }
 
@@ -170,7 +171,7 @@ export function buildQuestion(
   const spec = questionSpec(questionId);
   const copy = QUESTION_COPY[questionId];
   const options = optionsFor(spec.optionsFrom, availableBanks);
-  if (options.length === 0) throw new Error(`题目 ${questionId} 没有可用选项`);
+  if (options.length === 0) throw new Error(t("judge.no_options", { question: questionId }));
 
   const criteria: Record<string, string | null> = {};
   for (const option of options) {
@@ -184,7 +185,9 @@ export function buildQuestion(
       criteria[option] = availableBanks.find((bank) => bank.id === option)?.description ?? null;
       continue;
     }
-    if (!Object.hasOwn(copy.criteria, option)) throw new Error(`题目 ${questionId} 的选项 ${option} 没有判据`);
+    if (!Object.hasOwn(copy.criteria, option)) {
+      throw new Error(t("judge.missing_criteria", { question: questionId, option }));
+    }
     criteria[option] = copy.criteria[option] ?? null;
   }
 
@@ -215,7 +218,9 @@ export function buildJudgeState(
   focusFacts: Readonly<Record<string, JsonValue>> = {},
 ): JudgeState {
   const projection = CONTEXT_PROJECTIONS.find((candidate) => candidate.questionId === questionId);
-  if (projection === undefined) throw new Error(`CONTEXT_PROJECTIONS 未登记 ${questionId} 的投影`);
+  if (projection === undefined) {
+    throw new Error(t("judge.missing_projection", { question: questionId }));
+  }
 
   const pool = fieldPool(step, availableBanks, env, focusFacts);
   const focus = pick(pool, projection.focus);
@@ -488,9 +493,11 @@ async function askChoice(
   const state = buildJudgeState(step, availableBanks, env, questionId, focusFacts);
   const answers = await judgePort(state, { [questionId]: question });
   const answer = answers[questionId];
-  if (answer === undefined) throw new Error(`judge 没有回答 ${questionId}`);
+  if (answer === undefined) throw new Error(t("judge.no_answer", { question: questionId }));
   if (!Object.hasOwn(question.criteria, answer.choice)) {
-    throw new Error(`judge 答出了 ${questionId} 选项集之外的 ${answer.choice}（INV-4）`);
+    throw new Error(
+      t("judge.out_of_options", { question: questionId, option: answer.choice }),
+    );
   }
   return answer;
 }
@@ -581,6 +588,8 @@ function optionMap<Option extends string>(
   questionId: string,
 ): EngineActionId {
   const action = (table as Readonly<Record<string, EngineActionId>>)[option];
-  if (action === undefined) throw new Error(`题目 ${questionId} 的选项 ${option} 没有对应动作`);
+  if (action === undefined) {
+    throw new Error(t("judge.no_action_for_option", { question: questionId, option }));
+  }
   return action;
 }

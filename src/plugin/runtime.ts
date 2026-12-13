@@ -31,6 +31,7 @@ import {
   readFirstConfigCandidate,
   saveProjectPatch,
 } from "../core/config.ts";
+import { resolveLocale, t, withLocale, type Locale } from "../core/i18n.ts";
 import { RetryQueue, type EnqueueOptions, type QueueRunReport, type QueuedRetry } from "../core/queue.ts";
 import type { BankConfig, ConfigProblem, HindsightConfig } from "../core/types.ts";
 import { getBuiltinPromptPack, type PromptPack } from "../core/prompt-pack.ts";
@@ -118,49 +119,64 @@ export async function loadConfig(
 
   if (globalLayer.status === "missing" && projectLayer.status === "missing") return { status: "missing", paths };
 
-  const globalNormalized = globalLayer.status === "ok" ? normalizeConfigLayer(globalLayer.data) : undefined;
-  const projectNormalized = projectLayer.status === "ok" ? normalizeConfigLayer(projectLayer.data) : undefined;
+  const explicitLocale =
+    localeOf(projectLayer) ?? localeOf(globalLayer) ?? resolveLocale("auto");
+  // 归一/合并/校验里生成的诊断必须立刻用配置声明的语言，而不是等运行时装配完成。
+  return withLocale(explicitLocale, async (): Promise<ConfigDiscovery> => {
+    const globalNormalized = globalLayer.status === "ok" ? normalizeConfigLayer(globalLayer.data) : undefined;
+    const projectNormalized = projectLayer.status === "ok" ? normalizeConfigLayer(projectLayer.data) : undefined;
 
-  const layerProblems = [...(globalNormalized?.problems ?? []), ...(projectNormalized?.problems ?? [])];
-  if (layerProblems.length > 0) return { status: "invalid", paths, problems: layerProblems };
+    const layerProblems = [...(globalNormalized?.problems ?? []), ...(projectNormalized?.problems ?? [])];
+    if (layerProblems.length > 0) return { status: "invalid", paths, problems: layerProblems };
 
-  const merged = mergeConfigLayers(globalNormalized?.raw ?? {}, projectNormalized?.raw ?? {});
-  const parsed = parseConfig(merged, { role });
-  if (!parsed.ok) return { status: "invalid", paths, problems: parsed.problems };
+    const merged = mergeConfigLayers(globalNormalized?.raw ?? {}, projectNormalized?.raw ?? {});
+    const parsed = parseConfig(merged, { role, locale: explicitLocale });
+    if (!parsed.ok) return { status: "invalid", paths, problems: parsed.problems };
 
-  const warnings = mergeWarnings([
-    globalNormalized?.warnings ?? [],
-    projectNormalized?.warnings ?? [],
-    parsed.config.warnings ?? [],
-  ]);
-  const config = warnings.length > 0 ? { ...parsed.config, warnings } : parsed.config;
+    const warnings = mergeWarnings([
+      globalNormalized?.warnings ?? [],
+      projectNormalized?.warnings ?? [],
+      parsed.config.warnings ?? [],
+    ]);
+    const config = warnings.length > 0 ? { ...parsed.config, warnings } : parsed.config;
 
-  const loaded: string[] = [];
-  if (globalLayer.status === "ok") loaded.push(globalLayer.path);
-  if (projectLayer.status === "ok") loaded.push(projectLayer.path);
-  return { status: "ok", paths, config, loaded };
+    const loaded: string[] = [];
+    if (globalLayer.status === "ok") loaded.push(globalLayer.path);
+    if (projectLayer.status === "ok") loaded.push(projectLayer.path);
+    return { status: "ok", paths, config, loaded };
+  });
+}
+
+/** 单层原始配置里显式声明的语言；`auto` 或缺省不算声明（继续看下一层或环境）。 */
+function localeOf(layer: { readonly status: string; readonly data?: Record<string, unknown> }): Locale | undefined {
+  if (layer.status !== "ok") return undefined;
+  const value = layer.data?.locale;
+  return value === "en" || value === "zh" ? value : undefined;
 }
 
 /** 未配置时的用户可见说明：指出缺哪份文件、或配置错在哪一项。 */
 export function describeDiscovery(discovery: ConfigDiscovery, cwd: string): string {
   switch (discovery.status) {
     case "missing":
-      return [
-        "Hindsight 插件尚未配置：两份配置都不存在。",
-        `- 全局：${discovery.paths.global}`,
-        `- 项目：${discovery.paths.project}`,
-        `  （cwd = ${cwd}）`,
-        "至少需要 { \"baseUrl\": \"http://…\", \"banks\": [{ \"id\": \"…\", \"bankId\": \"…\", \"retain\": { \"scopes\": \"per_tag\" } }] }。",
-      ].join("\n");
+      return t("runtime.config.missing", {
+        global: discovery.paths.global,
+        project: discovery.paths.project,
+        cwd,
+      });
     case "invalid":
       return [
-        "Hindsight 配置未通过校验，插件静止：",
-        ...discovery.problems.map((problem) => `- \`${problem.key || "<root>"}\`：${problem.message}`),
+        t("runtime.config.invalid_header"),
+        ...discovery.problems.map((problem) =>
+          t("runtime.config.problem", {
+            key: problem.key || t("runtime.config.root_key"),
+            message: problem.message,
+          }),
+        ),
       ].join("\n");
     case "ok":
       return discovery.config.enabled
-        ? "Hindsight 运行时未装配（会话尚未开始）。"
-        : "Hindsight 配置里 enabled=false，插件按配置静止。";
+        ? t("runtime.config.not_assembled")
+        : t("runtime.config.disabled");
   }
 }
 
@@ -178,7 +194,7 @@ export async function saveProjectConfig(cwd: string, patch: Readonly<Record<stri
   const active = await readFirstConfigCandidate(layerCandidates(paths.project, paths.project));
   if (active.status === "invalid") {
     // 覆盖一份写坏的文件会丢掉用户手写的内容；报出来让人先修，写盘不在此处悄悄发生。
-    throw new Error(`项目配置无法解析，未写入 ${paths.project}：${active.message}`);
+    throw new Error(t("runtime.config.write_failed", { project: paths.project, message: active.message }));
   }
   const activeProjectRaw = active.status === "ok" ? active.data : {};
   await saveProjectPatch(paths.project, activeProjectRaw, patchLayer(patch));
@@ -264,7 +280,7 @@ function configGeneration(config: HindsightConfig): string {
 /** 只读子视图的队列：可以查看，不允许写或重放，避免子代理产生后台维护副作用。 */
 class ReadOnlyRetryQueue extends RetryQueue {
   override async enqueue(_bank: string, _item: RetainItem, _options: EnqueueOptions = {}): Promise<QueuedRetry> {
-    throw new Error("只读子会话不能写入重试队列");
+    throw new Error(t("runtime.read_only_queue"));
   }
 
   override async process(_submitter: RetainSubmitter): Promise<QueueRunReport> {
@@ -274,6 +290,8 @@ class ReadOnlyRetryQueue extends RetryQueue {
 
 export class HindsightPluginRuntime {
   readonly config: HindsightConfig;
+  /** 本会话生效的语言；会话内不变，所有派生运行时（子代理）继承同一值。 */
+  readonly locale: Locale;
   readonly cwd: string;
   readonly promptPack: PromptPack;
   readonly client: HindsightHttpClient;
@@ -287,13 +305,15 @@ export class HindsightPluginRuntime {
   readonly generation: string;
   readonly owner: RuntimeOwnerIdentity;
   /** 最近一次探测的结论；未探测时 healthy=false 且 error 说明原因。 */
-  status: RuntimeStatus = { healthy: false, error: "尚未探测" };
+  status: RuntimeStatus;
 
   #operations: PluginOperation[] = [];
   #nextSeq = 1;
 
   constructor(options: RuntimeOptions) {
     this.config = options.config;
+    this.locale = resolveLocale(options.config.locale);
+    this.status = { healthy: false, error: t("runtime.status.not_probed", undefined, this.locale) };
     this.cwd = options.cwd;
     this.promptPack = options.promptPack ?? getBuiltinPromptPack();
     this.mainSessionId = options.mainSessionId ?? null;
@@ -656,7 +676,7 @@ export function stopRuntime(runtime?: HindsightPluginRuntime): void {
 
 /** 探一次 `/version`：成功即 healthy 并记下版本，失败只更新状态，不抛给调用方。 */
 export async function probeRuntime(runtime: HindsightPluginRuntime | undefined = active): Promise<RuntimeStatus> {
-  if (runtime === undefined) return { healthy: false, error: "运行时未装配" };
+  if (runtime === undefined) return { healthy: false, error: t("runtime.status.no_runtime") };
   try {
     const signal = runtime.config.timeoutMs > 0 ? AbortSignal.timeout(runtime.config.timeoutMs) : undefined;
     const version = await runtime.client.getVersion({
