@@ -16,12 +16,12 @@ export const pluginEn = {
   "runtime.config.invalid_header": "Hindsight config failed validation; the plugin stays idle:",
   "runtime.config.problem": "- `{key}`: {message}",
   "runtime.config.root_key": "<root>",
-  "runtime.config.not_assembled": "The Hindsight runtime is not assembled (the session has not started yet).",
+  "runtime.config.not_assembled": "The Hindsight runtime is not ready yet (the session has not started).",
   "runtime.config.disabled": "enabled=false in the Hindsight config; the plugin stays idle as configured.",
   "runtime.config.write_failed": "Cannot parse the project config; nothing was written to {project}: {message}",
   "runtime.read_only_queue": "A read-only sub-session cannot enqueue retries.",
   "runtime.status.not_probed": "not probed yet",
-  "runtime.status.no_runtime": "runtime not assembled",
+  "runtime.status.no_runtime": "runtime not ready",
 
   // ── 工具：参数、审批与回执 ────────────────────────────────
   "tool.provide_action": "provide an action or a nonblank intent",
@@ -116,7 +116,7 @@ export const pluginEn = {
   "url.query_placeholder": "<keywords>",
   "url.error.title_main_only": "Main-session-only view",
   "url.error.main_only_detail":
-    "This view is readable only in the main session that assembled the Hindsight runtime; the current call carries no main-session identity.",
+    "This view is readable only in the main session that initialized the Hindsight runtime; the current call carries no main-session identity.",
   "url.error.main_only_step_banks": "Subagents can read the bank namespaces: `read hindsight://<bank>/`.",
   "url.error.main_only_step_search": "Search with `hindsight://<bank>/recall?query=<keywords>`.",
   "url.error.title_unknown_path": "No such path",
@@ -465,19 +465,19 @@ export const pluginZh = {
   "runtime.config.invalid_header": "Hindsight 配置未通过校验，插件静止：",
   "runtime.config.problem": "- `{key}`：{message}",
   "runtime.config.root_key": "<root>",
-  "runtime.config.not_assembled": "Hindsight 运行时未装配（会话尚未开始）。",
-  "runtime.config.disabled": "Hindsight 配置里 enabled=false，插件按配置静止。",
+  "runtime.config.not_assembled": "Hindsight 插件尚未就绪（会话还未启动）。",
+  "runtime.config.disabled": "Hindsight 配置里 enabled=false，插件按配置保持关闭。",
   "runtime.config.write_failed": "项目配置无法解析，未写入 {project}：{message}",
   "runtime.read_only_queue": "只读子会话不能写入重试队列",
   "runtime.status.not_probed": "尚未探测",
-  "runtime.status.no_runtime": "运行时未装配",
+  "runtime.status.no_runtime": "插件尚未就绪",
 
   // ── 工具：参数、审批与回执 ────────────────────────────────
   "tool.provide_action": "请提供 action，或非空的 intent",
   "tool.invalid_arguments":
-    "参数无效：请提供带槽位的 `action`，或只带 content/file/target 的非空 `intent`。",
+    "参数无效：请提供带对应参数的 `action`，或仅带 content/file/target 的非空 `intent`。",
   "tool.policy_changed":
-    "这次调用是在配置代际 {approved} 下通过审批的，当前代际是 {current}；旧审批不能复用到新策略上。",
+    "这次调用是在旧配置版本 {approved} 下通过审批的，当前配置已更新为 {current}；旧审批不能复用到新配置上。",
   "tool.legacy_failed": "legacy 判定失败：{error}",
   "tool.legacy_unavailable": "legacy 路由不可用：{error}",
   "tool.legacy_use_action":
@@ -487,24 +487,16 @@ export const pluginZh = {
   "tool.unknown": "未知",
 
   "tool.usage.title": "# Hindsight",
-  "tool.usage.intro": [
-    "一个工具，动作有类型。提供 `action` 及其槽位；`intent` 是可选的",
-    "自然语言形式（legacy 解析，`routingMode: hybrid|judge`）。已知键若不适用于所选动作，",
-    "会被拒绝而不是猜测。",
-  ].join("\n"),
+  "tool.usage.intro":
+    "单工具多动作入口：传入带具体参数的 `action` 即可；`intent` 是旧版自然语言模式（`routingMode: hybrid|judge`）的可选入口。不适用于所选动作的字段会直接拒绝，绝不替你猜测。",
   "tool.usage.actions_heading": "## 动作",
   "tool.usage.fields_heading": "## 字段",
   "tool.usage.action_line": "- `{id}` — {summary}",
   "tool.usage.field_line": "- `{name}`（{type}{required}）— {description}",
   "tool.usage.required": "，必填",
   "tool.usage.recall_heading": "## 召回",
-  "tool.usage.recall_body": [
-    "`recallMode: subagent` 时，显式 `recall` 会从当前对话 fork 一个原生 omp 子代理；回执",
-    "带有 `agent://<agentId>` 与 `proc://<jobId>`。立刻继续未被阻塞的工作；只在记忆答案",
-    "确实阻塞你时调用 `wait`。随时用",
-    '`write({path:"agent://<agentId>",content:"<追问>"})` 追加指引；它的原生结果会带回证据。',
-    "`programmatic`/`judge` 则返回内联事实与规范门牌。",
-  ].join("\n"),
+  "tool.usage.recall_body":
+    '在 `recallMode: subagent` 下，显式 `recall` 会从当前对话 fork 一个原生 omp 子代理去查库，并返回 `agent://<agentId>` 与 `proc://<jobId>`。你可以先继续处理不依赖记忆的工作，真的需要等结果时再调用 `wait`。随时用 `write({path:"agent://<agentId>",content:"<追问>"})` 补充线索，最终结果会作为原生任务返回。`programmatic`/`judge` 模式则直接内联返回事实与门牌。',
   "tool.usage.explore_heading": "## 浏览",
   "tool.usage.explore_body": [
     "`read hindsight://`（bank 列表）、`read hindsight://<bank>`（路由）、`read hindsight://plugin/config`、",
@@ -512,11 +504,11 @@ export const pluginZh = {
   ].join("\n"),
 
   "tool.delegation.started":
-    "记忆检索已从当前对话启动子代理：`agent://{agentId}`{job} · request `{requestId}`。",
-  "tool.delegation.job": "（job `proc://{jobId}`）",
+    "已基于当前对话派发后台记忆检索子代理：`agent://{agentId}`{job}（request `{requestId}`）。",
+  "tool.delegation.job": "，任务 `proc://{jobId}`",
   "tool.delegation.body": [
-    "它只读检索 Hindsight，并把证据门牌作为原生任务结果返回。",
-    "可以立刻继续未被阻塞的工作；只在确实被记忆答案阻塞时调用 `wait`。",
+    "它只做只读检索，查完后通过原生任务结果返回带门牌的证据。",
+    "你可以先继续处理不依赖这项记忆的工作，真的需要等结果时再调 `wait`。",
   ].join("\n"),
   "tool.delegation.steer":
     '随时用 `write({path:"agent://{agentId}",content:"<追问>"})` 追加线索，不必重新查询。',
@@ -544,12 +536,12 @@ export const pluginZh = {
   "tool.receipt.recall_engine": "，经由 {engine}",
   "tool.receipt.recall_reached": " · 命中库 {banks}",
   "tool.receipt.recall_failed": " · 失败库 {banks}",
-  "tool.receipt.knowledge_page": "：页面 `{pagePath}`（来源查询：{sourceQuery}）",
+  "tool.receipt.knowledge_page": "：页面 `{pagePath}`（取材问题：{sourceQuery}）",
   "tool.receipt.delegated": "：{disposition} agent://{agentId}{job}（request {requestId}）",
   "tool.receipt.delegated_job": "，proc://{jobId}",
   "tool.receipt.other": "：{kind} {code} — {reason}",
 
-  "tool.readonly_guard.diagnosis": "写动作在只读子代理环境中被阻止：载荷已提供，但子代理不能修改远端状态。",
+  "tool.readonly_guard.diagnosis": "当前处于只读子代理环境，禁止写入（已收到载荷，但子代理不能修改远端记忆库）。",
   "tool.readonly_guard.suggested": "把结论交回主会话执行写入。",
 
   // ── URL 资源树：通用错误页 ─────────────────────────────────
@@ -714,10 +706,10 @@ export const pluginZh = {
 
   // ── URL：附件 ────────────────────────────────────────────
   "url.attachment.title": "# 附件：{id}",
-  "url.attachment.bank": "- Bank: `{bank}`",
+  "url.attachment.bank": "- Bank：`{bank}`",
   "url.attachment.receipt": "- 门牌：`{path}`",
   "url.attachment.cache_path": "- 本地缓存：`{path}`",
-  "url.attachment.media_type": "- Media Type: `{type}`",
+  "url.attachment.media_type": "- 媒体类型：`{type}`",
   "url.attachment.cached_note":
     "- 提示：该附件已成功拉取原始二进制流，已通过 `locate` 提供给宿主 read 工具作为真实图像载荷。",
   "url.attachment.endpoint": "- 服务端端点：`GET /banks/:bank/attachments/:id`",
@@ -728,8 +720,8 @@ export const pluginZh = {
     "2. **图像已存在但问答为空**：若附件确实已入库但针对图像的问答（VLM/Vision reflect）返回空，请检查调用时的 intent 是否提供了具体的提问，或该 bank 是否配置了视觉多模态能力。",
   "url.attachment.troubleshooting_3":
     "3. **附件字节读取**：宿主 `read` 会经 `locate` 读取落盘的原始字节；若仍未落盘，请检查 bank 名、附件 id 与服务端连通性。",
-  "url.attachments.title": "# Attachments: {bank}",
-  "url.attachments.bank": "- Bank: `{bank}`",
+  "url.attachments.title": "# 附件：{bank}",
+  "url.attachments.bank": "- Bank：`{bank}`",
   "url.attachments.path": "- 路径：`{path}`",
   "url.attachments.empty": "_当前库内文档中未发现图片或多媒体附件。_",
   "url.attachments.found": "共发现 {count} 个附件（扫描最近 {docs} 篇文档）：",
@@ -811,8 +803,8 @@ export const pluginZh = {
 
   // ── 召回编排：原生子代理 ─────────────────────────────────
   "recall.host.fork_notice": [
-    "以上是父会话对话的副本，仅作背景上下文。",
-    "不要继续、修改或完成父代理的编码任务；只执行下面 Hindsight 记忆检索的分配。",
+    "以上是父会话对话的副本，仅作背景参考。",
+    "不要继续、修改或接手父代理的编码工作，只负责下面交代的 Hindsight 记忆检索任务。",
   ].join("\n"),
   "recall.host.fork_fallback_compaction":
     "父会话即将压缩上下文，请基于继承的当前对话找出接下来最关键的长期记忆、已确认决策、架构约束与历史踩坑，帮压缩后的主代理无缝衔接",
@@ -836,7 +828,7 @@ export const pluginZh = {
     '只在发现会改变父代理下一步的紧急结论时，提前 write({ path: "agent://{parentAgentId}", content: "..." })。',
   "recall.host.final_report":
     "最终把核对过的报告（含 hindsight:// 门牌）作为原生任务结果返回一次，不要重复发送。",
-  "recall.host.solution_space": "跨已配置 Hindsight bank 的有界记忆检索",
+  "recall.host.solution_space": "在已配置的 Hindsight 记忆库中做有界记忆检索",
   "recall.host.fault.owner_unavailable": "找不到与调用方身份匹配的本地会话",
   "recall.host.fault.job_manager_unavailable": "当前会话没有原生后台任务管理器",
   "recall.host.fault.plan_mode": "计划模式不支持召回子代理",
@@ -848,7 +840,7 @@ export const pluginZh = {
   "recall.service.handle_job": " · proc://{jobId}",
   "recall.service.handle_banks": "库：{banks}",
   "recall.service.handle_purpose": "目的：{purpose}",
-  "recall.service.handle_continue": "可以立刻继续未被阻塞的工作；只在确实被记忆答案阻塞时调用 wait。",
+  "recall.service.handle_continue": "先继续手里不依赖这项记忆的工作，需要结果时再调 wait。",
   "recall.service.handle_steer": "随时用 {steer} 追加线索或收窄范围。",
   "recall.service.purpose_compaction": "压缩前上下文衔接",
   "recall.service.skip.recursion_guard": "召回子代理只做只读检索",
@@ -873,6 +865,6 @@ export const pluginZh = {
   "recall.reason.judge_suppressed": "注入判定未通过（{confidence}）",
   "recall.rerank.no_answer": "judge 没有回答 candidate_rerank",
   "recall.rerank.out_of_set": "judge 答出了 candidate_rerank 选项集之外的 {choice}（INV-4）",
-  "recall.render.anti_pattern": "anti-pattern · past failed attempt, do not retry",
+  "recall.render.anti_pattern": "反模式 · 历史踩坑，切勿重复尝试",
   "recall.render.unknown": "未知",
 } satisfies Record<keyof typeof pluginEn, string>;

@@ -531,7 +531,7 @@ export const coreZh = {
     "含 {placeholder} 但没有可用的角色名：显式传入 role，或配置 defaultRole",
   "config.invalid_observation_scopes":
     "必须是 observationScopes：scope 模式名，或非空的标签组列表（INV-10 不留空）",
-  "config.legacy_recall_mode": "旧值 {value} 已迁移；规范 recallMode 不保存 cadence",
+  "config.legacy_recall_mode": "旧值 {value} 已自动迁移；新的 recallMode 只表示召回引擎，不再包含触发频率",
   "config.must_be_string_array": "必须是字符串数组",
   "config.legacy_trigger_ignored": "未识别的旧触发点 {value} 已忽略",
   "config.legacy_triggers_migrated": "旧触发点已迁移为 passiveTriggers",
@@ -652,7 +652,7 @@ export const coreZh = {
     "_这篇页面已建立索引（{time}），但作用域内没有匹配的事实（例如观测），因此正文为空。_",
   "render.page.empty": "_这篇页面还没有内容；首次构建正在进行。_",
   "render.model.unknown_time": "未知时间",
-  "render.model.generated_fresh": "内容已生成（最近刷新 {time}）— 模型状态新鲜。",
+  "render.model.generated_fresh": "内容已生成（最近刷新：{time}）— 当前为最新状态。",
   "render.model.generated_stale":
     "内容已生成（最近刷新 {time}）— 库内有新记忆等待下次刷新整合，当前呈现已归纳版本，非刷新失败。",
   "render.model.pending":
@@ -660,7 +660,7 @@ export const coreZh = {
   "render.model.refresh_failed":
     "刷新失败（失败时间 {time}）；当前无内容，可通过 refresh 重新触发。",
   "render.model.kp_not_built": "知识页后台模型尚未完成构建。",
-  "render.model.built_fresh": "已完成构建（最近刷新 {time}）— 模型状态新鲜。",
+  "render.model.built_fresh": "已完成构建（最近刷新：{time}）— 当前为最新状态。",
   "render.model.built_stale": "已完成构建（最近刷新 {time}）— 库内有新记忆等待下次刷新整合。",
   "render.model.built_empty": "已完成刷新（{time}），但在当前取材范围与过滤条件下未提取到有效内容。",
   "render.model.empty": "_这个心智模型还没有内容；还没有任何一次刷新完成。_",
@@ -816,7 +816,8 @@ export const coreZh = {
   "ops.legacy_not_wired":
     "legacy 判定未装配：自然语言意图需要 judge 端口；显式 action 不需要它。",
   "ops.stale_generation":
-    "计划是在配置代际 {plan} 下生成的，当前代际是 {current}；旧审批不能复用到新策略上。",
+    "该执行计划生成于旧配置版本 {plan}，当前配置已更新为 {current}；旧审批不能复用到新配置上。",
+
   "ops.stale_bank": "计划目标库 {bank} 已不在当前策略里；请在当前配置下重新发起这次调用。",
   "ops.readonly_write": "{action} 是写操作，当前会话处于只读子代理环境。",
   "ops.dispatch_required": "动作 {action} 必须由适配层派发：请通过 ToolPorts.dispatch 注入资源视图。",

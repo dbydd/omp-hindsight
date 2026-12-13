@@ -19,7 +19,7 @@ export const uiEn = {
   "ui.status.connected": "Connected",
   "ui.status.degraded": "Degraded",
   "ui.status.unconfigured": "Unconfigured",
-  "ui.status.detail.unconfigured": "Neither config file exists, or the runtime has not been assembled yet",
+  "ui.status.detail.unconfigured": "Neither config file exists, or the runtime is not initialized yet",
   "ui.status.detail.notProbed": "not probed yet",
   "ui.status.banks": "Banks: {count}",
   "ui.status.bankNames": " ({names})",
@@ -138,18 +138,18 @@ export const uiEn = {
 
 export const uiZh = {
   // ── /hindsight 命令 ───────────────────────────────────────
-  "ui.command.description": "打开 Hindsight 控制台：连接与召回配置、本地离线重试队列。",
+  "ui.command.description": "打开 Hindsight 控制台：管理连接、召回配置与本地离线重试队列。",
   "ui.command.tab.config": "基础配置",
   "ui.command.tab.queue": "重试队列",
   "ui.command.usage": "用法：/hindsight [config|queue]",
   "ui.command.noUi":
-    "这个环境没有可交互界面，Hindsight 控制台打不开。同样的内容可以用 read 打开 hindsight://plugin/config 与 hindsight://queue。",
+    "当前环境没有交互界面，无法打开 Hindsight 控制台；同样内容可直接 read hindsight://plugin/config 与 hindsight://queue。",
 
   // ── 常驻状态条 ────────────────────────────────────────────
   "ui.status.connected": "已连接",
   "ui.status.degraded": "异常降级",
   "ui.status.unconfigured": "未配置",
-  "ui.status.detail.unconfigured": "两份配置都不存在，或运行时尚未装配",
+  "ui.status.detail.unconfigured": "未找到全局或项目配置文件，插件尚未启动",
   "ui.status.detail.notProbed": "尚未探测",
   "ui.status.banks": "记忆库：{count}",
   "ui.status.bankNames": "（{names}）",
@@ -172,13 +172,13 @@ export const uiZh = {
   "ui.message.anchorSuffix": " · {anchor}",
   "ui.message.recallFallback": "召回",
   "ui.message.disposition.started": "已启动",
-  "ui.message.disposition.joined": "已加入",
+  "ui.message.disposition.joined": "已并入",
   "ui.message.disposition.reused": "已复用",
   "ui.message.request": " · 请求 {id}",
   "ui.message.banks": "记忆库：{banks}",
   "ui.message.purpose": "目的：{query}",
-  "ui.message.steer": "引导：{steer}",
-  "ui.message.keepWorking": "继续当前工作；只有记忆结果阻塞你时才调用 wait。",
+  "ui.message.steer": "追问 / 纠偏：{steer}",
+  "ui.message.keepWorking": "先继续手里不依赖这项记忆的工作，需要结果时再调 wait。",
 
   // ── 控制台 Sheet ──────────────────────────────────────────
   "ui.sheet.title": "Hindsight 控制台与配置",
@@ -186,17 +186,17 @@ export const uiZh = {
   "ui.sheet.tab.queue": "重试队列",
   "ui.sheet.footer": "Esc 关闭 · Tab 切换字段 · Ctrl+Enter 保存",
   "ui.sheet.openFailed": "打开 Hindsight 控制台失败：{error}",
-  "ui.sheet.configIntro": "保存会写入项目的 .omp/omp-hindsight.json，并就地重建运行时。",
+  "ui.sheet.configIntro": "保存后会写入项目配置 .omp/omp-hindsight.json 并立即生效。",
 
   "ui.sheet.field.baseUrl.label": "Hindsight 服务地址 (baseUrl)",
   "ui.sheet.field.baseUrl.hint": "本地容器或云端实例的根地址，例如 http://127.0.0.1:8888",
   "ui.sheet.field.apiKeyEnvVar.label": "API 密钥环境变量 (apiKeyEnvVar)",
-  "ui.sheet.field.apiKeyEnvVar.hint": "密钥只从这个变量读取；明文永远不会写入磁盘配置",
+  "ui.sheet.field.apiKeyEnvVar.hint": "只从这个环境变量读取密钥，配置里绝不落明文",
   "ui.sheet.field.recallModelRole.label": "召回子代理模型角色 (recallModelRole)",
   "ui.sheet.field.recallModelRole.hint":
-    "omp modelRoles 名称（默认 memory，回退 smol 再到父会话）、精确的 provider/model-id，或 inherit",
+    "omp modelRoles 角色名（默认 memory，依次回退到 smol 和当前模型），或直接填 provider/model-id / inherit",
   "ui.sheet.field.recallEffort.label": "召回子代理推理强度 (recallEffort)",
-  "ui.sheet.field.recallEffort.hint": "可选 lo | med | hi；留空则沿用宿主的 task 推理强度设置",
+  "ui.sheet.field.recallEffort.hint": "可选 lo | med | hi；留空则沿用 omp 默认设置",
   "ui.sheet.field.recallBudget.label": "召回预算 (recallBudget)",
   "ui.sheet.field.recallBudget.hint": "low / mid / high：交给 Hindsight 的检索预算档位",
 
@@ -213,9 +213,9 @@ export const uiZh = {
   "ui.sheet.modes.routing": "路由：",
   "ui.sheet.modes.recall": "召回：",
   "ui.sheet.modes.passive": "被动：",
-  "ui.sheet.modes.cadence": "节奏：",
+  "ui.sheet.modes.cadence": "频率：",
   "ui.sheet.modes.retainNudge": "沉淀提醒",
-  "ui.sheet.modes.hint": "被动触发集合为空时只做显式召回。保存会原子地修补项目配置。",
+  "ui.sheet.modes.hint": "不勾选被动触发时仅手动召回；保存时只更新项目配置里的改动项。",
 
   "ui.sheet.locale.title": "界面语言 (locale)",
   "ui.sheet.locale.hint":
@@ -229,27 +229,28 @@ export const uiZh = {
   "ui.sheet.queue.heading": "本地离线重试队列：",
   "ui.sheet.queue.resending": "重发中",
   "ui.sheet.queue.resend": "立即重发",
-  "ui.sheet.queue.runtimeMissing": "运行时未装配",
-  "ui.sheet.queue.noRuntime": "运行时未装配，读不到本地队列：请先填写并保存连接配置。",
+  "ui.sheet.queue.runtimeMissing": "插件尚未就绪",
+  "ui.sheet.queue.noRuntime": "插件尚未就绪，暂时读不到本地队列：请先填写并保存连接配置。",
   "ui.sheet.queue.emptyTitle": "队列为空",
-  "ui.sheet.queue.emptyBody": "所有暂存内容都已异步送达 Hindsight。",
+  "ui.sheet.queue.emptyBody": "所有待发记录都已同步到 Hindsight。",
   "ui.sheet.queue.failedHeader": "失败（不会自动重试）",
-  "ui.sheet.queue.corruptHeader": "损坏条目（原样保留在 failed/ 下）",
+  "ui.sheet.queue.corruptHeader": "损坏条目（原样保留在 failed/ 目录）",
   "ui.sheet.queue.bank": "记忆库 {bank}",
-  "ui.sheet.queue.attempts": " · {count} 次尝试",
+  "ui.sheet.queue.attempts": " · 已尝试 {count} 次",
   "ui.sheet.queue.readFailed": "读取本地重试队列失败：{error}",
 
   "ui.sheet.error.baseUrl": "服务地址不能为空：请填 http://host:port。",
-  "ui.sheet.error.apiKeyEnvVar": "API 密钥环境变量不能为空（即使服务端不校验密钥也要给出变量名）。",
-  "ui.sheet.error.recallModelRole": "召回模型角色不能为空：请填角色名、provider/model-id，或 inherit。",
+  "ui.sheet.error.apiKeyEnvVar": "请填写 API 密钥环境变量名（服务端不验密时保留默认值即可）。",
+  "ui.sheet.error.recallModelRole": "请填写召回模型角色名、provider/model-id 或 inherit。",
   "ui.sheet.error.recallEffort": "召回推理强度只能是 lo、med、hi 或留空。",
   "ui.sheet.error.recallBudget": "召回预算只能是 low、mid 或 high。",
 
-  "ui.sheet.save.ok": "配置已保存，运行时已重建。",
-  "ui.sheet.save.runtimeMissing": "配置已保存，但运行时未加载：请检查配置是否合法以及 enabled 开关。",
+  "ui.sheet.save.ok": "配置已保存并立即生效。",
+  "ui.sheet.save.runtimeMissing": "配置已保存，但插件未启动：请检查配置格式以及 enabled 开关。",
   "ui.sheet.save.failed": "保存失败：{error}",
 
-  "ui.sheet.drain.noRuntime": "运行时未装配，队列未重发：请先保存连接配置。",
-  "ui.sheet.drain.report": "已重发 {sent} 条，仍在队列 {queued} 条，失败 {failed} 条，损坏 {corrupt} 条。",
+  "ui.sheet.drain.noRuntime": "插件尚未就绪，未执行重发：请先保存连接配置。",
+  "ui.sheet.drain.report": "已重发 {sent} 条，待发 {queued} 条，失败 {failed} 条，损坏 {corrupt} 条。",
+
   "ui.sheet.drain.failed": "重发失败：{error}",
 } satisfies Record<keyof typeof uiEn, string>;

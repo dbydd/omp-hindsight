@@ -356,17 +356,17 @@ describe("plugin bilingual output", () => {
       const sheet = new HindsightSheet(() => { closed = true; }, ctx, host, "config");
       try {
         const render = () => nodeText(sheet.node.children());
-        expect(render()).toContain("保存会写入项目的 .omp/omp-hindsight.json");
+        expect(render()).toContain("保存后会写入项目配置 .omp/omp-hindsight.json");
 
         sheet.handleAction("hindsight.sheet.locale.en");
         expect(render()).toContain("Saving writes the project's .omp/omp-hindsight.json");
 
         sheet.handleAction("hindsight.sheet.locale.zh");
-        expect(render()).toContain("保存会写入项目的 .omp/omp-hindsight.json");
+        expect(render()).toContain("保存后会写入项目配置 .omp/omp-hindsight.json");
 
         process.env.OMP_HINDSIGHT_LOCALE = "zh";
         sheet.handleAction("hindsight.sheet.locale.auto");
-        expect(render()).toContain("保存会写入项目的 .omp/omp-hindsight.json");
+        expect(render()).toContain("保存后会写入项目配置 .omp/omp-hindsight.json");
         expect(closed).toBe(false);
       } finally {
         sheet.dispose();
