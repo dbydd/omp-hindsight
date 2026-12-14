@@ -5,6 +5,8 @@ import { join } from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { UserMessage } from "@oh-my-pi/pi-ai";
 import type { CustomMessagePayload, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { parseConfig } from "../src/core/config.ts";
 import { RetryQueue } from "../src/core/queue.ts";
@@ -175,6 +177,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await stopRuntime();
+  AgentRegistry.resetGlobalForTests();
   setConfigLoader(undefined);
   await Promise.all(roots.map((root) => rm(root, { recursive: true, force: true })));
   roots = [];
@@ -229,7 +232,7 @@ describe("pre-compaction trigger", () => {
     });
   });
 
-  test("subagent dispatch finishes before the hook resolves", async () => {
+  test("subagent dispatch finishes before the hook resolves and holds inline fallback until session_compact", async () => {
     const h = harness();
     const p = await parent("owner-precompact-subagent");
     const { promise, resolve } = Promise.withResolvers<RecallDispatch>();
@@ -250,7 +253,10 @@ describe("pre-compaction trigger", () => {
     expect(h.sent).toHaveLength(0);
     resolve(h.inline);
     await expect(hook).resolves.toBeUndefined();
+    expect(h.sent).toHaveLength(0);
+    await emit(h, "session_compact", {}, p.ctx);
     expect(h.sent).toHaveLength(1);
+    expect(h.sent[0]?.options).toEqual({ triggerTurn: false });
   });
 
   test("a recall failure is logged and never blocks compaction", async () => {
@@ -270,7 +276,8 @@ describe("pre-compaction trigger", () => {
     expect(h.warns).toContain("hindsight.lifecycle.compaction_recall_failed");
   });
 
-  test("inline results are delivered once and stale runtimes are ignored", async () => {
+  test("inline results wait for session_compact, support late resolution and mid-turn aside, and drop stale runtimes", async () => {
+    // Case 1: inline resolves before session_compact (idle).
     const h = harness();
     const p = await parent("owner-precompact-inline", { recallMode: "programmatic" });
     registerLifecycle(h.pi, h.service);
@@ -280,10 +287,39 @@ describe("pre-compaction trigger", () => {
       signal: new AbortController().signal,
     }, p.ctx);
     await Promise.resolve();
+    expect(h.sent).toHaveLength(0);
+    await emit(h, "session_compact", {}, p.ctx);
     expect(h.sent).toHaveLength(1);
     expect(h.sent[0]?.message).toMatchObject({ role: "custom", customType: "hindsight.recall", attribution: "agent" });
-    expect(h.sent[0]?.options).toEqual({ deliverAs: "nextTurn", triggerTurn: false });
+    expect(h.sent[0]?.options).toEqual({ triggerTurn: false });
 
+    // Case 2: session_compact commits before slow inline resolves during mid-turn streaming.
+    const late = harness();
+    const m = await parent("owner-precompact-late", { recallMode: "programmatic" });
+    const lateSession = {
+      sessionManager: m.sm,
+      isStreaming: true,
+      agent: { state: { isStreaming: true } },
+    } as unknown as AgentSession;
+    AgentRegistry.global().register({ id: m.id, displayName: m.id, kind: "main", session: lateSession, sessionFile: m.sm.getSessionFile() });
+    const lateCtx = { ...m.ctx, isIdle: () => false } as unknown as ExtensionContext;
+    const latePending = Promise.withResolvers<RecallDispatch>();
+    late.service.request = () => latePending.promise;
+    registerLifecycle(late.pi, late.service);
+    await emit(late, "session_before_compact", {
+      preparation: { firstKeptEntryId: "kept-2" },
+      branchEntries: [],
+      signal: new AbortController().signal,
+    }, lateCtx);
+    await emit(late, "session_compact", {}, lateCtx);
+    expect(late.sent).toHaveLength(0);
+    latePending.resolve(late.inline);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(late.sent).toHaveLength(1);
+    expect(late.sent[0]?.options).toEqual({ deliverAs: "aside" });
+
+    // Case 3: stale runtime after session stop is ignored even if session_compact runs.
     const stale = harness();
     const q = await parent("owner-precompact-stale", { recallMode: "programmatic" });
     const { promise, resolve } = Promise.withResolvers<RecallDispatch>();
@@ -296,6 +332,7 @@ describe("pre-compaction trigger", () => {
     }, q.ctx);
     stopRuntime(q.runtime);
     resolve(stale.inline);
+    await emit(stale, "session_compact", {}, q.ctx);
     await Promise.resolve();
     await Promise.resolve();
     expect(stale.sent).toHaveLength(0);

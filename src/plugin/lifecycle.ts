@@ -15,7 +15,7 @@ import {
   type LastTurn,
   type RecallTurnSample,
 } from "./recall.ts";
-import { isRecallSubagent } from "./recall-host.ts";
+import { isAgentLoopStreaming, isRecallSubagent, isSessionIdle, ownerSession } from "./recall-host.ts";
 import type { RecallService } from "./recall-service.ts";
 import {
   HindsightPluginRuntime,
@@ -37,6 +37,12 @@ interface TurnRecallCacheEntry {
   readonly timestamp: number;
 }
 
+interface PendingCompactionInline {
+  readonly runtime: HindsightPluginRuntime;
+  committed: boolean;
+  message?: CustomMessagePayload;
+}
+
 interface SessionRecallState {
   debounce?: DebounceTracker;
   turns: number;
@@ -44,6 +50,7 @@ interface SessionRecallState {
   injectedThisSession: number;
   readonly injectedIds: Set<string>;
   cache?: { readonly key: string; readonly entry: TurnRecallCacheEntry };
+  pendingCompactionInline?: PendingCompactionInline;
   detachStatus?: () => void;
 }
 
@@ -311,6 +318,9 @@ export function registerLifecycle(pi: ExtensionAPI, recall?: RecallService): voi
       if (runtime === undefined || recall === undefined) return;
       const config = runtime.config;
       if (!isMainHook(ctx) || config.recallMode === "off" || !config.passiveTriggers.includes("post-compaction")) return;
+      const state = stateFor(ctx, true)!;
+      const pendingInline: PendingCompactionInline = { runtime, committed: false };
+      state.pendingCompactionInline = pendingInline;
       const anchorId = event.preparation?.firstKeptEntryId ?? ctx.sessionManager.getLeafId() ?? "compact";
       const run = recall.request(ctx, runtime, {
         trigger: "post-compaction",
@@ -319,11 +329,25 @@ export function registerLifecycle(pi: ExtensionAPI, recall?: RecallService): voi
         anchorId,
       }).then((dispatch) => {
         if (runtimeFor(ctx) !== runtime) {
+          if (state.pendingCompactionInline === pendingInline) state.pendingCompactionInline = undefined;
           recall.retire(sessionId(ctx));
           return;
         }
-        if (dispatch.kind === "inline" && dispatch.message !== undefined) deliverInline(pi, dispatch.message);
-      }).catch((error) => pi.logger.warn("hindsight.lifecycle.compaction_recall_failed", { error: describe(error) }));
+        if (state.pendingCompactionInline !== pendingInline) return;
+        if (dispatch.kind === "inline" && dispatch.message !== undefined) {
+          if (pendingInline.committed) {
+            state.pendingCompactionInline = undefined;
+            deliverPostCompactionInline(pi, ctx, dispatch.message);
+          } else {
+            pendingInline.message = dispatch.message;
+          }
+          return;
+        }
+        state.pendingCompactionInline = undefined;
+      }).catch((error) => {
+        if (state.pendingCompactionInline === pendingInline) state.pendingCompactionInline = undefined;
+        pi.logger.warn("hindsight.lifecycle.compaction_recall_failed", { error: describe(error) });
+      });
       // A native subagent dispatch only stages the fork and returns once the task is accepted, so
       // awaiting it snapshots the pre-compaction transcript before the compactor rewrites it.
       // Inline engines can wait on HTTP/judge calls; never let those stall compaction.
@@ -336,7 +360,19 @@ export function registerLifecycle(pi: ExtensionAPI, recall?: RecallService): voi
     withLocale(localeFor(ctx), async () => {
       const state = stateFor(ctx, true)!;
       resetState(state);
-      if (runtimeFor(ctx) === undefined) return;
+      const runtime = runtimeFor(ctx);
+      const pendingInline = state.pendingCompactionInline;
+      if (pendingInline !== undefined) {
+        if (runtime !== pendingInline.runtime) {
+          state.pendingCompactionInline = undefined;
+        } else if (pendingInline.message !== undefined) {
+          state.pendingCompactionInline = undefined;
+          deliverPostCompactionInline(pi, ctx, pendingInline.message);
+        } else {
+          pendingInline.committed = true;
+        }
+      }
+      if (runtime === undefined) return;
       // Maintenance is independent of recall and remains main-only.
       if (ctx.agent.kind === "main") {
         try {
@@ -414,6 +450,19 @@ export function registerLifecycle(pi: ExtensionAPI, recall?: RecallService): voi
 }
 
 function deliverInline(pi: ExtensionAPI, message: CustomMessagePayload): void {
+  pi.sendMessage(message, { deliverAs: "nextTurn", triggerTurn: false });
+}
+
+function deliverPostCompactionInline(pi: ExtensionAPI, ctx: ExtensionContext, message: CustomMessagePayload): void {
+  const session = ownerSession(ctx);
+  if (isSessionIdle(ctx, session)) {
+    pi.sendMessage(message, { triggerTurn: false });
+    return;
+  }
+  if (isAgentLoopStreaming(session)) {
+    pi.sendMessage(message, { deliverAs: "aside" });
+    return;
+  }
   pi.sendMessage(message, { deliverAs: "nextTurn", triggerTurn: false });
 }
 

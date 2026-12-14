@@ -5,13 +5,17 @@
 
 import { randomUUID } from "node:crypto";
 import type { CustomMessagePayload, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { PassiveTrigger } from "../../ssot/spec.ts";
 import { t, withLocale } from "../core/i18n.ts";
 import type { BankConfig } from "../core/types.ts";
 import {
   DispatchFault,
   installForkHooks,
+  isAgentLoopStreaming,
+  isRecallJobSettled,
   isRecallSubagent,
+  isSessionIdle,
   launchRecallSubagent,
   ownerSession,
 } from "./recall-host.ts";
@@ -54,13 +58,24 @@ export type InlineRecallFn = (
 
 const skipped = (code: string, reason: string): RecallDispatch => ({ kind: "skipped", code, reason });
 
+interface PendingCompactionHandle {
+  readonly runtime: HindsightPluginRuntime;
+  readonly dispatch: Extract<RecallDispatch, { kind: "agent" }>;
+  readonly req: RecallRequest;
+}
+
 export function createRecallService(pi: ExtensionAPI, inline: InlineRecallFn): RecallService {
   const pending = installForkHooks(pi);
   /** sessionId → 已触发过的压缩边界：同一压缩最多召回一次。 */
   const lastCompactKey = new Map<string, string>();
+  /** sessionId → 在 `session_before_compact` 派发、待 `session_compact` 落盘后投递的句柄回执。 */
+  const pendingHandles = new Map<string, PendingCompactionHandle>();
   const retire = (sessionId: string) => {
+    const normalized = sessionId.replace(/^session:/, "");
     lastCompactKey.delete(sessionId);
-    lastCompactKey.delete(sessionId.replace(/^session:/, ""));
+    lastCompactKey.delete(normalized);
+    pendingHandles.delete(sessionId);
+    pendingHandles.delete(normalized);
   };
   const retireCaller = (_event: unknown, ctx: ExtensionContext) => {
     const sessionId = ctx.sessionManager.getSessionId();
@@ -70,29 +85,55 @@ export function createRecallService(pi: ExtensionAPI, inline: InlineRecallFn): R
   pi.on("session_clear", retireCaller);
   pi.on("session_switch", retireCaller);
 
-  function postHandle(ctx: ExtensionContext, dispatch: Extract<RecallDispatch, { kind: "agent" }>, req: RecallRequest) {
+  // 回执卡必须在 `session_compact` 之后投递：压缩前发在空闲压缩时会落在旧上下文一侧，
+  // 且在流式压缩时用 `deliverAs: "nextTurn"` 会滞留到下一次用户 prompt 才冲出。
+  pi.on("session_compact", (_event, ctx) => {
+    const sessionId = ctx.sessionManager.getSessionId();
+    if (sessionId === undefined) return;
+    const staged = pendingHandles.get(sessionId);
+    if (staged === undefined) return;
+    pendingHandles.delete(sessionId);
+    if (runtimeFor(ctx) !== staged.runtime) return;
+    const session = ownerSession(ctx);
+    if (isRecallJobSettled(session, staged.dispatch.jobId)) return;
+    withLocale(staged.runtime.locale, () => postHandle(ctx, session, staged.dispatch, staged.req));
+  });
+
+  function postHandle(
+    ctx: ExtensionContext,
+    session: AgentSession | undefined,
+    dispatch: Extract<RecallDispatch, { kind: "agent" }>,
+    req: RecallRequest,
+  ) {
     const agent = `agent://${dispatch.agentId}`;
     const job = dispatch.jobId === undefined ? "" : t("recall.service.handle_job", { jobId: dispatch.jobId });
     const purpose = req.query.trim() || t("recall.service.purpose_compaction");
     const banks = req.banks.map((bank) => bank.id);
     const steer = `write({ path: "${agent}", content: "..." })`;
+    const payload = {
+      customType: RECALL_HANDLE_MESSAGE_TYPE,
+      attribution: "agent" as const,
+      display: true,
+      content: [
+        t("recall.service.handle_started", { agent, job }),
+        t("recall.service.handle_banks", { banks: banks.join(", ") }),
+        t("recall.service.handle_purpose", { purpose }),
+        t("recall.service.handle_continue"),
+        t("recall.service.handle_steer", { steer }),
+      ].join("\n"),
+      details: { ...dispatch, banks, query: purpose, anchorId: req.anchorId, steer },
+    };
     try {
-      pi.sendMessage(
-        {
-          customType: RECALL_HANDLE_MESSAGE_TYPE,
-          attribution: "agent",
-          display: true,
-          content: [
-            t("recall.service.handle_started", { agent, job }),
-            t("recall.service.handle_banks", { banks: banks.join(", ") }),
-            t("recall.service.handle_purpose", { purpose }),
-            t("recall.service.handle_continue"),
-            t("recall.service.handle_steer", { steer }),
-          ].join("\n"),
-          details: { ...dispatch, banks, query: purpose, anchorId: req.anchorId, steer },
-        },
-        { deliverAs: "nextTurn", triggerTurn: false },
-      );
+      if (isSessionIdle(ctx, session)) {
+        // 空闲压缩：默认投递立即落盘并渲染在压缩条目之后，且不触发新回合。
+        pi.sendMessage(payload, { triggerTurn: false });
+      } else if (isAgentLoopStreaming(session)) {
+        // Mid-turn 压缩：当前 agent loop 仍在跑，用 aside 在紧接的下一步边界注入，可即时 steer。
+        pi.sendMessage(payload, { deliverAs: "aside" });
+      } else {
+        // Post-turn / pre-prompt 收尾中：避免 nextTurn 滞留到下轮新消息，也避免 aside 额外唤醒一轮模型。
+        pi.sendMessage({ ...payload, excludeFromContext: true }, { triggerTurn: false });
+      }
     } catch {
       // 回执只是提示：发送失败不能反过来打断已经启动的检索。
     }
@@ -143,7 +184,10 @@ export function createRecallService(pi: ExtensionAPI, inline: InlineRecallFn): R
             actions: ["recall", req.trigger, ...(req.anchorId === null ? [] : [req.anchorId]), `agent://${agentId}`, ...(jobId === undefined ? [] : [`proc://${jobId}`])],
           });
           const dispatch: Extract<RecallDispatch, { kind: "agent" }> = { kind: "agent", disposition: "started", requestId, agentId, ...(jobId === undefined ? {} : { jobId }) };
-          if (req.trigger === "post-compaction") postHandle(ctx, dispatch, req);
+          if (req.trigger === "post-compaction") {
+            const sessionId = ctx.sessionManager.getSessionId();
+            if (sessionId !== undefined) pendingHandles.set(sessionId, { runtime, dispatch, req });
+          }
           return dispatch;
         } catch (error) {
           const fault = error instanceof DispatchFault ? error : new DispatchFault("recall_error", error instanceof Error ? error.message : String(error));

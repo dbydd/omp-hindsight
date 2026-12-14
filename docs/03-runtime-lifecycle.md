@@ -99,7 +99,7 @@
 { kind: "delegated_recall", requestId, agentId, jobId?, disposition: "started" | "joined" | "reused" }
 ```
 
-显式调用直接返回 `agent://<childId>` 与 `proc://<jobId>`；被动路径只发**一条** `role:"custom"`、`attribution:"agent"`、`deliverAs:"nextTurn"`、`triggerTurn:false` 的句柄通知，并写一条 `hindsight://plugin/operations`。绝不把请求里的标签当作分配 ID。
+显式调用直接返回 `agent://<childId>` 与 `proc://<jobId>`；被动路径在 `session_before_compact` 暂存句柄、待 `session_compact` 落盘且子代理仍在运行时发**一条** `role:"custom"`、`attribution:"agent"` 的句柄通知（空闲压缩用默认投递 `triggerTurn:false`、mid-turn 流式压缩用 `deliverAs:"aside"`、回合收尾阶段用 `excludeFromContext:true` 且 `triggerTurn:false`，避免 `nextTurn` 滞留到下轮用户消息），并写一条 `hindsight://plugin/operations`。绝不把请求里的标签当作分配 ID。
 
 ### 4. 工具对等与防递归
 

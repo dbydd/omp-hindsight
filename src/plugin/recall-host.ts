@@ -53,6 +53,25 @@ export function ownerSession(ctx: ExtensionContext): AgentSession | undefined {
   return exact ?? (count === 1 ? byFile : undefined);
 }
 
+/** Whether the owner session's inner agent loop is actively streaming a turn (mid-turn compaction). */
+export function isAgentLoopStreaming(session: AgentSession | undefined): boolean {
+  return session?.agent?.state?.isStreaming === true;
+}
+
+/** Whether the caller session is idle (manual `/compact` or idle compaction). */
+export function isSessionIdle(ctx: ExtensionContext, session: AgentSession | undefined): boolean {
+  if (typeof ctx.isIdle === "function") return ctx.isIdle();
+  if (session !== undefined && typeof session.isStreaming === "boolean") return !session.isStreaming;
+  return !isAgentLoopStreaming(session);
+}
+
+/** Whether a launched recall job has already left the `running` state before its receipt is posted. */
+export function isRecallJobSettled(session: AgentSession | undefined, jobId: string | undefined): boolean {
+  if (jobId === undefined) return false;
+  const job = session?.asyncJobManager?.getJob?.(jobId);
+  return job !== undefined && job.status !== "running";
+}
+
 /** `memory` falls back to `smol`, then to the parent's model; an explicit selector wins. */
 export function resolveRecallModel(session: AgentSession, config: HindsightConfig): string | undefined {
   const spec = config.recallModelRole.trim();

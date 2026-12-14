@@ -319,6 +319,8 @@ describe("plugin bilingual output", () => {
           anchorId: `anchor-${locale}`,
         });
         expect(dispatch).toMatchObject({ kind: "agent" });
+        expect(harness.sent).toHaveLength(0);
+        await harness.emit("session_compact");
         expect(harness.sent).toHaveLength(1);
         const content = String(harness.sent[0]!.message.content);
         expect(content).toContain(locale === "en" ? "Memory recall started in the background" : "记忆检索已在后台启动");
@@ -448,6 +450,7 @@ interface RecallHarness {
   readonly runtime: HindsightPluginRuntime;
   readonly pi: ExtensionAPI;
   readonly sent: Array<{ message: { content: unknown }; options: unknown }>;
+  emit(event: string, payload?: unknown): Promise<void>;
   cleanup(): Promise<void>;
 }
 
@@ -521,6 +524,9 @@ async function makeRecallHarness(locale: "en" | "zh"): Promise<RecallHarness> {
     runtime,
     pi,
     sent,
+    async emit(event: string, payload: unknown = {}) {
+      for (const handler of handlers.get(event) ?? []) await handler(payload, ctx);
+    },
     async cleanup() {
       for (const handler of handlers.get("session_shutdown") ?? []) await handler({}, ctx);
       stopRuntime();

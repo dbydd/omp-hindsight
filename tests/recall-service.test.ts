@@ -19,6 +19,9 @@ interface Controls {
   jobs: boolean;
   planMode: boolean;
   task: boolean;
+  idle: boolean;
+  agentStreaming: boolean;
+  jobStatuses: Map<string, "running" | "completed" | "failed" | "cancelled">;
 }
 
 interface Parent {
@@ -35,7 +38,7 @@ interface Parent {
 let roots: string[];
 let pi: ExtensionAPI;
 let handlers: Map<string, Handler[]>;
-let sent: { message: { content: string; attribution: string; customType: string; display: boolean; details: Record<string, unknown> }; options: { deliverAs: string; triggerTurn: boolean } }[];
+let sent: { message: { content: string; attribution: string; customType: string; display: boolean; excludeFromContext?: boolean; details: Record<string, unknown> }; options?: { deliverAs?: string; triggerTurn?: boolean } }[];
 let calls: { id: string; input: Record<string, unknown> }[];
 let taskImpl: (id: string, input: Record<string, unknown>) => Promise<AgentToolResult<unknown>>;
 let inlineImpl: InlineRecallFn;
@@ -85,18 +88,47 @@ async function parent(id = "owner-a", patch: Record<string, unknown> = {}): Prom
   const cfg = config(patch);
   const agentId = `Main-${id}`;
   const runtime = new HindsightPluginRuntime({ config: cfg, cwd, paths: { global: "", project: "" }, loaded: [], mainSessionId: id, sessionFile: file, agentId });
-  const controls: Controls = { jobs: true, planMode: false, task: true };
+  const controls: Controls = {
+    jobs: true,
+    planMode: false,
+    task: true,
+    idle: true,
+    agentStreaming: false,
+    jobStatuses: new Map(),
+  };
   const api = {
     sessionManager: sm,
     settings: Settings.isolated(),
+    get isStreaming() {
+      return !controls.idle;
+    },
+    agent: {
+      state: {
+        get isStreaming() {
+          return controls.agentStreaming;
+        },
+      },
+    },
     get asyncJobManager() {
-      return controls.jobs ? {} : undefined;
+      return controls.jobs
+        ? {
+            getJob: (jobId: string) => {
+              const status = controls.jobStatuses.get(jobId);
+              return status === undefined ? undefined : { id: jobId, status };
+            },
+          }
+        : undefined;
     },
     getPlanModeState: () => controls.planMode ? { enabled: true } : undefined,
     getToolForEvalBridge: (name: string) => controls.task && name === "task" ? makeTool("task", taskImpl) : undefined,
     getToolByName: () => undefined,
   } as unknown as AgentSession;
-  const ctx = { cwd, sessionManager: sm, agent: { kind: "main", id: agentId, name: "main", depth: 0 } } as unknown as ExtensionContext;
+  const ctx = {
+    cwd,
+    sessionManager: sm,
+    agent: { kind: "main", id: agentId, name: "main", depth: 0 },
+    isIdle: () => controls.idle,
+  } as unknown as ExtensionContext;
   AgentRegistry.global().register({ id: agentId, displayName: agentId, kind: "main", session: api, sessionFile: file });
   bindRuntime(ctx, runtime);
   const created = { id, agentId, sm, file, runtime, api, ctx, controls };
@@ -186,31 +218,71 @@ describe("subagent dispatch", () => {
     expect(sent).toHaveLength(0);
   });
 
-  test("post-compaction delivery posts one rich steerable handle and dedupes the boundary", async () => {
+  test("post-compaction handle waits for session_compact, adapts to streaming state, and dedupes the boundary", async () => {
     const p = await parent();
     const service = createRecallService(pi, inlineImpl);
+
+    // Staged during session_before_compact: never sent before compaction commits.
     expect(await request(service, p, "", "post-compaction", "anchor-1")).toMatchObject({ kind: "agent" });
+    expect(sent).toHaveLength(0);
+
+    // Idle compaction: immediate default delivery after compaction entry, no turn started.
+    await emit("session_compact", {}, p.ctx);
     expect(sent).toHaveLength(1);
     const handle = sent[0]!;
     expect(handle.message.customType).toBe("hindsight.recall.handle");
     expect(handle.message.attribution).toBe("agent");
     expect(handle.message.display).toBe(true);
-    expect(handle.options).toEqual({ deliverAs: "nextTurn", triggerTurn: false });
+    expect(handle.message.excludeFromContext).toBeUndefined();
+    expect(handle.options).toEqual({ triggerTurn: false });
     expect(handle.message.content).toContain("agent://");
     expect(handle.message.content).toContain("proc://job-1");
     expect(handle.message.content).toContain("team");
     expect(handle.message.content).toContain('write({ path: "agent://');
     expect(handle.message.details).toMatchObject({ banks: ["team", "other"], anchorId: "anchor-1" });
 
+    // Duplicate boundary is skipped and does not re-stage a handle.
     expect(await request(service, p, "", "post-compaction", "anchor-1")).toMatchObject({ code: "already_requested" });
+    await emit("session_compact", {}, p.ctx);
     expect(calls).toHaveLength(1);
     expect(sent).toHaveLength(1);
 
+    // Mid-turn streaming compaction: delivers as aside at the next step boundary instead of nextTurn.
+    p.controls.idle = false;
+    p.controls.agentStreaming = true;
     expect(await request(service, p, "", "post-compaction", "anchor-2")).toMatchObject({ kind: "agent" });
+    expect(sent).toHaveLength(1);
+    await emit("session_compact", {}, p.ctx);
     expect(calls).toHaveLength(2);
+    expect(sent).toHaveLength(2);
+    expect(sent[1]!.message.excludeFromContext).toBeUndefined();
+    expect(sent[1]!.options).toEqual({ deliverAs: "aside" });
 
+    // Unwinding post-turn/pre-prompt compaction: excludes from context so it neither strands on nextTurn nor wakes a turn.
+    p.controls.idle = false;
+    p.controls.agentStreaming = false;
+    expect(await request(service, p, "", "post-compaction", "anchor-3")).toMatchObject({ kind: "agent" });
+    await emit("session_compact", {}, p.ctx);
+    expect(sent).toHaveLength(3);
+    expect(sent[2]!.message.excludeFromContext).toBe(true);
+    expect(sent[2]!.options).toEqual({ triggerTurn: false });
+
+    // Settled subagent before session_compact: suppress stale Started card.
+    p.controls.idle = true;
+    p.controls.jobStatuses.set("job-4", "completed");
+    expect(await request(service, p, "", "post-compaction", "anchor-4")).toMatchObject({ kind: "agent", jobId: "job-4" });
+    await emit("session_compact", {}, p.ctx);
+    expect(sent).toHaveLength(3);
+
+    // Retired session clears both dedupe key and any staged handle from a cancelled compaction.
+    p.controls.jobStatuses.clear();
+    expect(await request(service, p, "", "post-compaction", "anchor-5")).toMatchObject({ kind: "agent" });
     service.retire(p.id);
-    expect(await request(service, p, "", "post-compaction", "anchor-2")).toMatchObject({ kind: "agent" });
+    await emit("session_compact", {}, p.ctx);
+    expect(sent).toHaveLength(3);
+    expect(await request(service, p, "", "post-compaction", "anchor-5")).toMatchObject({ kind: "agent" });
+    await emit("session_compact", {}, p.ctx);
+    expect(sent).toHaveLength(4);
   });
 
   test("fallback to the inline engine only when configured, otherwise a diagnostic error", async () => {

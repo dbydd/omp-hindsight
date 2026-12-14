@@ -100,7 +100,7 @@ if (!router.canHandle("hindsight://")) router.register(hindsightProtocolHandler)
 - 单条任务项，`toolCallId` 由插件生成且稳定可追踪。批量模式用 `{context:"Retrieve scoped Hindsight evidence for the parent.", tasks:[...]}`；非批量用扁平项。`task` 与 `steps` 互斥；不传 `sourceSession`、`solutionSpace`、`fork:self`、额外 checkout 或 `task.tools`。
 - 模型由 `before_subagent_spawn` 返回 `{ model }`：按 `recallModelRole`（默认 `memory`）→ `smol` → 当前模型解析；`recallEffort` 仅在宿主允许 `task.enableEffort` 时透传。
 - 成功条件来自返回 details：恰好一条 progress 行、`details.async.type === "task"`、非空 jobId、非空 `progress[0].id`、无 `isError`；`manager.getJob(jobId).agentId` 只作佐证。
-- 回执：`DelegatedRecallReceipt { kind:"delegated_recall", requestId, agentId, jobId?, disposition:"started"|"joined"|"reused" }`。显式调用直接返回 `agent://<childId>` 与 `proc://<jobId>`；被动路径只发一条 `role:"custom"`、`attribution:"agent"` 的句柄通知（`deliverAs:"nextTurn"`，`triggerTurn:false`），并写一条 `hindsight://plugin/operations` 记录。
+- 回执：`DelegatedRecallReceipt { kind:"delegated_recall", requestId, agentId, jobId?, disposition:"started"|"joined"|"reused" }`。显式调用直接返回 `agent://<childId>` 与 `proc://<jobId>`；被动路径在 `session_compact` 后且子代理仍在运行时发一条 `role:"custom"`、`attribution:"agent"` 的句柄通知（空闲默认 `triggerTurn:false`、mid-turn 用 `deliverAs:"aside"`、回合收尾用 `excludeFromContext:true`），并写一条 `hindsight://plugin/operations` 记录。
 
 ### 5. 双向通信与结果
 
