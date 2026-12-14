@@ -367,6 +367,37 @@ describe("plugin bilingual output", () => {
         process.env.OMP_HINDSIGHT_LOCALE = "zh";
         sheet.handleAction("hindsight.sheet.locale.auto");
         expect(render()).toContain("保存后会写入项目配置 .omp/omp-hindsight.json");
+
+        // Default subagent + post-compaction: shows subagent fields, hides cadence, uses bank root paths (not /stats).
+        expect(render()).toContain("recallModelRole");
+        expect(render()).toContain("recallEffort");
+        expect(render()).toContain("被动：");
+        expect(render()).not.toContain("频率：");
+        expect(render()).toContain("平时由 Agent 主动召回");
+        expect(render()).toContain("hindsight://plugin/config");
+        expect(render()).not.toContain("/stats");
+
+        // Enabling context trigger reveals cadence controls; disabling hides them again.
+        sheet.handleAction("hindsight.sheet.trigger.context");
+        expect(render()).toContain("频率：");
+        expect(render()).toContain("已开启按轮自动召回");
+        sheet.handleAction("hindsight.sheet.trigger.context");
+        expect(render()).not.toContain("频率：");
+
+        // Programmatic recall hides subagent-only model/effort fields but keeps budget and passive triggers.
+        sheet.handleAction("hindsight.sheet.mode.recall.programmatic");
+        expect(render()).not.toContain("recallModelRole");
+        expect(render()).not.toContain("recallEffort");
+        expect(render()).toContain("recallBudget");
+        expect(render()).toContain("被动：");
+
+        // Recall off hides subagent fields, budget, passive triggers, and cadence.
+        sheet.handleAction("hindsight.sheet.mode.recall.off");
+        expect(render()).not.toContain("recallModelRole");
+        expect(render()).not.toContain("recallBudget");
+        expect(render()).not.toContain("被动：");
+        expect(render()).not.toContain("频率：");
+        expect(render()).toContain("已关闭召回");
         expect(closed).toBe(false);
       } finally {
         sheet.dispose();

@@ -57,11 +57,14 @@ export interface SheetHost {
 
 export type SheetTab = "config" | "queue";
 
-const FIELDS = ["baseUrl", "apiKeyEnvVar", "recallModelRole", "recallEffort", "recallBudget"] as const;
+const CONNECTION_FIELDS = ["baseUrl", "apiKeyEnvVar"] as const;
+const SUBAGENT_FIELDS = ["recallModelRole", "recallEffort"] as const;
+
+const FIELDS = [...CONNECTION_FIELDS, ...SUBAGENT_FIELDS, "recallBudget"] as const;
 type FieldName = (typeof FIELDS)[number];
 
 /** 有输入框的字段；`recallBudget` 用三个按钮选，不是文本。 */
-const TEXT_FIELDS = ["baseUrl", "apiKeyEnvVar", "recallModelRole", "recallEffort"] as const;
+const TEXT_FIELDS = [...CONNECTION_FIELDS, ...SUBAGENT_FIELDS] as const;
 type TextFieldName = (typeof TEXT_FIELDS)[number];
 
 const EFFORTS = ["lo", "med", "hi"] as const;
@@ -232,6 +235,19 @@ export class HindsightSheet {
     this.#notice.set({ text: message, tone: "error" });
   }
 
+  #usesTurnCadence(mode = this.#recallMode(), triggers = this.#passiveTriggers()): boolean {
+    return mode !== "off" && (triggers.includes("context") || triggers.includes("turn-end"));
+  }
+
+  #visibleTextFields(): readonly TextFieldName[] {
+    return this.#recallMode.peek() === "subagent" ? TEXT_FIELDS : CONNECTION_FIELDS;
+  }
+
+  #syncActiveField(): void {
+    const visible = this.#visibleTextFields();
+    if (!visible.includes(this.#active.peek())) this.#active.set(visible[0]!);
+  }
+
   #setFieldLine(name: TextFieldName, next: LineValue): void {
     const current = this.#fields.peek();
     if (current[name].text === next.text && current[name].cursor === next.cursor) return;
@@ -256,16 +272,23 @@ export class HindsightSheet {
     if (apiKeyEnvVar.length === 0) {
       return this.#fail(t("ui.sheet.error.apiKeyEnvVar", undefined, locale));
     }
+    const recallMode = this.#recallMode.peek();
+    const passiveTriggers = this.#passiveTriggers.peek();
+    const usesSubagent = recallMode === "subagent";
+    const usesTurnCadence = this.#usesTurnCadence(recallMode, passiveTriggers);
+
     const recallModelRole = fields.recallModelRole.text.trim();
-    if (recallModelRole.length === 0) {
-      return this.#fail(t("ui.sheet.error.recallModelRole", undefined, locale));
-    }
     const recallEffort = fields.recallEffort.text.trim();
-    if (recallEffort.length > 0 && !(EFFORTS as readonly string[]).includes(recallEffort)) {
-      return this.#fail(t("ui.sheet.error.recallEffort", undefined, locale));
+    if (usesSubagent) {
+      if (recallModelRole.length === 0) {
+        return this.#fail(t("ui.sheet.error.recallModelRole", undefined, locale));
+      }
+      if (recallEffort.length > 0 && !(EFFORTS as readonly string[]).includes(recallEffort)) {
+        return this.#fail(t("ui.sheet.error.recallEffort", undefined, locale));
+      }
     }
     const recallBudget = this.#budget.peek();
-    if (!(BUDGETS as readonly string[]).includes(recallBudget)) {
+    if (recallMode !== "off" && !(BUDGETS as readonly string[]).includes(recallBudget)) {
       return this.#fail(t("ui.sheet.error.recallBudget", undefined, locale));
     }
 
@@ -275,14 +298,22 @@ export class HindsightSheet {
       await saveProjectConfig(this.ctx.cwd, {
         baseUrl,
         apiKeyEnvVar,
-        recallModelRole,
-        ...(recallEffort.length === 0 ? {} : { recallEffort }),
-        recallBudget,
-        routingMode: this.#routingMode(),
-        recallMode: this.#recallMode(),
-        passiveTriggers: this.#passiveTriggers(),
-        passiveCadence: this.#passiveCadence(),
-        retainNudge: this.#retainNudge(),
+        routingMode: this.#routingMode.peek(),
+        recallMode,
+        ...(recallMode === "off"
+          ? {}
+          : {
+              recallBudget,
+              passiveTriggers,
+              ...(usesTurnCadence ? { passiveCadence: this.#passiveCadence.peek() } : {}),
+            }),
+        ...(usesSubagent
+          ? {
+              recallModelRole,
+              ...(recallEffort.length === 0 ? {} : { recallEffort }),
+            }
+          : {}),
+        retainNudge: this.#retainNudge.peek(),
         locale: this.#locale.peek(),
       });
       const runtime = await this.host.startRuntime(this.ctx);
@@ -368,6 +399,7 @@ export class HindsightSheet {
     }
     if (act.startsWith("hindsight.sheet.mode.recall.")) {
       this.#recallMode.set(act.slice("hindsight.sheet.mode.recall.".length));
+      this.#syncActiveField();
       return;
     }
     if (act.startsWith("hindsight.sheet.mode.cadence.")) {
@@ -398,7 +430,7 @@ export class HindsightSheet {
     }
     if (act.startsWith("hindsight.sheet.field.")) {
       const name = act.slice("hindsight.sheet.field.".length);
-      if (isTextField(name)) this.#active.set(name);
+      if (isTextField(name) && this.#visibleTextFields().includes(name)) this.#active.set(name);
     }
   }
 
@@ -414,9 +446,11 @@ export class HindsightSheet {
     }
     if (key.id === "tab" || key.id === "shift+tab") {
       if (this.#tab.peek() === "config") {
-        const step = key.id === "shift+tab" ? TEXT_FIELDS.length - 1 : 1;
+        const visible = this.#visibleTextFields();
+        const step = key.id === "shift+tab" ? visible.length - 1 : 1;
         const current = this.#active.peek();
-        const next = TEXT_FIELDS[(TEXT_FIELDS.indexOf(current) + step) % TEXT_FIELDS.length];
+        const idx = Math.max(0, visible.indexOf(current));
+        const next = visible[(idx + step) % visible.length];
         if (next !== undefined) this.#active.set(next);
       } else {
         this.#tab.set("config");
@@ -498,17 +532,21 @@ export class HindsightSheet {
 
   #buildConfig(): UiNode<"col"> {
     const locale = this.#uiLocale();
+    const recallMode = this.#recallMode();
+    const renderField = (name: TextFieldName): JSXNode => () =>
+      this.#active() === name ? this.#buildActiveField(name) : this.#buildFieldRow(name);
     const children: JSXNode[] = [
       textNode([span(t("ui.sheet.configIntro", undefined, locale), "muted")], { wrap: "word" }),
+      ...CONNECTION_FIELDS.map(renderField),
+      this.#buildModes(),
     ];
-    for (const name of FIELDS) {
-      if (name === "recallBudget") {
-        children.push(this.#buildBudget());
-        continue;
-      }
-      children.push(() => (this.#active() === name ? this.#buildActiveField(name) : this.#buildFieldRow(name)));
+    if (recallMode === "subagent") {
+      children.push(...SUBAGENT_FIELDS.map(renderField));
     }
-    children.push(this.#buildModes());
+
+    if (recallMode !== "off") {
+      children.push(this.#buildBudget());
+    }
     children.push(this.#buildLocale());
     children.push(this.#buildPaths());
     children.push(
@@ -606,6 +644,9 @@ export class HindsightSheet {
 
   #buildModes(): UiNode<"col"> {
     const locale = this.#uiLocale();
+    const recallMode = this.#recallMode();
+    const passiveTriggers = this.#passiveTriggers();
+    const usesTurnCadence = this.#usesTurnCadence(recallMode, passiveTriggers);
     const choices = (values: readonly string[], prefix: string, active: () => string) => values.map((value) =>
       actionButton(value, `${prefix}.${value}`, {
         tone: () => active() === value ? "accent" : undefined,
@@ -613,25 +654,39 @@ export class HindsightSheet {
       }),
     );
     const triggers: PassiveTrigger[] = ["post-compaction", "context", "turn-end"];
-    return el("col", {
-      gap: "sm",
-      role: `${SHEET_ROLE}.modes`,
-      children: [
-        textNode([span(t("ui.sheet.modes.title", undefined, locale), "strong")], { truncate: "end" }),
-        el("row", { gap: "sm", children: [textNode([span(t("ui.sheet.modes.routing", undefined, locale), "muted")]), ...choices(["direct", "hybrid", "judge"], "hindsight.sheet.mode.routing", this.#routingMode)] }),
-        el("row", { gap: "sm", children: [textNode([span(t("ui.sheet.modes.recall", undefined, locale), "muted")]), ...choices(["subagent", "programmatic", "judge", "off"], "hindsight.sheet.mode.recall", this.#recallMode)] }),
+    const hintKey = recallMode === "off"
+      ? "ui.sheet.modes.hint.off"
+      : usesTurnCadence
+        ? "ui.sheet.modes.hint.turnBased"
+        : passiveTriggers.includes("post-compaction")
+          ? "ui.sheet.modes.hint.compactionOnly"
+          : "ui.sheet.modes.hint.explicitOnly";
+    const rows: JSXNode[] = [
+      textNode([span(t("ui.sheet.modes.title", undefined, locale), "strong")], { truncate: "end" }),
+      el("row", { gap: "sm", children: [textNode([span(t("ui.sheet.modes.routing", undefined, locale), "muted")]), ...choices(["direct", "hybrid", "judge"], "hindsight.sheet.mode.routing", this.#routingMode)] }),
+      el("row", { gap: "sm", children: [textNode([span(t("ui.sheet.modes.recall", undefined, locale), "muted")]), ...choices(["subagent", "programmatic", "judge", "off"], "hindsight.sheet.mode.recall", this.#recallMode)] }),
+    ];
+    if (recallMode !== "off") {
+      rows.push(
         el("row", { gap: "sm", children: [textNode([span(t("ui.sheet.modes.passive", undefined, locale), "muted")]), ...triggers.map((trigger) => actionButton(trigger, `hindsight.sheet.trigger.${trigger}`, {
           tone: () => this.#passiveTriggers().includes(trigger) ? "accent" : undefined,
           onAction: () => this.handleAction(`hindsight.sheet.trigger.${trigger}`),
         }))] }),
+      );
+    }
+    if (usesTurnCadence) {
+      rows.push(
         el("row", { gap: "sm", children: [textNode([span(t("ui.sheet.modes.cadence", undefined, locale), "muted")]), ...choices(["every-turn", "every-n-turns"], "hindsight.sheet.mode.cadence", this.#passiveCadence)] }),
-        actionButton(t("ui.sheet.modes.retainNudge", undefined, locale), "hindsight.sheet.retain-nudge", {
-          tone: () => this.#retainNudge() ? "accent" : undefined,
-          onAction: () => this.handleAction("hindsight.sheet.retain-nudge"),
-        }),
-        textNode([span(t("ui.sheet.modes.hint", undefined, locale), "dim")], { wrap: "word" }),
-      ],
-    }, "modes");
+      );
+    }
+    rows.push(
+      actionButton(t("ui.sheet.modes.retainNudge", undefined, locale), "hindsight.sheet.retain-nudge", {
+        tone: () => this.#retainNudge() ? "accent" : undefined,
+        onAction: () => this.handleAction("hindsight.sheet.retain-nudge"),
+      }),
+      textNode([span(t(hintKey, undefined, locale), "dim")], { wrap: "word" }),
+    );
+    return el("col", { gap: "sm", role: `${SHEET_ROLE}.modes`, children: rows }, "modes");
   }
 
   /** 语言选择：点击即改预览语言，保存时写回项目配置。 */
@@ -671,13 +726,13 @@ export class HindsightSheet {
     );
   }
 
-  /** 只读门牌：让用户知道这些配置与队列在资源树里对应哪几条路径。 */
+  /** 只读门牌：让用户知道这些配置与记忆库在资源树里对应哪几条路径。 */
   #buildPaths(): UiNode<"text"> {
     const locale = this.#uiLocale();
     const runtime = runtimeFor(this.ctx);
-    const paths = ["hindsight://"];
+    const paths = ["hindsight://", "hindsight://plugin/config"];
     if (runtime !== undefined) {
-      for (const bank of runtime.config.banks) paths.push(`hindsight://${bank.id}/stats`);
+      for (const bank of runtime.config.banks) paths.push(`hindsight://${bank.id}`);
     }
     return textNode([span(t("ui.sheet.paths", undefined, locale), "muted"), span(` ${paths.join("  ")}`, "mono dim")], {
       wrap: "word",

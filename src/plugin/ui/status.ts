@@ -25,6 +25,12 @@ const STATUS_LABEL_KEYS = {
   Unconfigured: "ui.status.unconfigured",
 } as const;
 
+const TRIGGER_LABEL_KEYS = {
+  "post-compaction": "ui.status.trigger.postCompaction",
+  context: "ui.status.trigger.context",
+  "turn-end": "ui.status.trigger.turnEnd",
+} as const;
+
 type StatusLabel = keyof typeof STATUS_LABEL_KEYS;
 
 interface StatusView {
@@ -36,6 +42,7 @@ interface StatusView {
   readonly detail: string;
   readonly modes: string;
   readonly triggers: string;
+  readonly rawTriggers: string;
 }
 
 export class HindsightStatus {
@@ -69,9 +76,20 @@ export class HindsightStatus {
         detail: t("ui.status.detail.unconfigured", undefined, locale),
         modes: "—",
         triggers: "—",
+        rawTriggers: "—",
       };
     }
     const status = runtime.status;
+    const { routingMode, recallMode, passiveTriggers, passiveCadence } = runtime.config;
+    // passiveCadence only applies to context/turn-end triggers; omit it for compaction-only or explicit-only setups.
+    const usesCadence = passiveTriggers.includes("context") || passiveTriggers.includes("turn-end");
+    const modes = usesCadence
+      ? `${routingMode}/${recallMode}/${passiveCadence}`
+      : `${routingMode}/${recallMode}`;
+    const triggerLabels = passiveTriggers.map((trigger) => {
+      const key = TRIGGER_LABEL_KEYS[trigger as keyof typeof TRIGGER_LABEL_KEYS];
+      return key === undefined ? trigger : t(key, undefined, locale);
+    });
     return {
       label: status.healthy ? "Connected" : "Degraded",
       tone: status.healthy ? "success" : "warning",
@@ -79,10 +97,11 @@ export class HindsightStatus {
       names: runtime.config.banks.map((bank) => bank.id).join(", ") || "—",
       pending: this.#pending,
       detail: status.healthy
-        ? (status.version ?? "")
+        ? (status.version ?? t("ui.status.connected", undefined, locale))
         : (status.error ?? t("ui.status.detail.notProbed", undefined, locale)),
-      modes: `${runtime.config.routingMode} / ${runtime.config.recallMode} / ${runtime.config.passiveCadence}`,
-      triggers: runtime.config.passiveTriggers.join(", ") || t("ui.status.explicitOnly", undefined, locale),
+      modes,
+      triggers: triggerLabels.join(" / ") || t("ui.status.explicitOnly", undefined, locale),
+      rawTriggers: passiveTriggers.join(", ") || t("ui.status.explicitOnly", undefined, locale),
     };
   }
 
@@ -129,56 +148,54 @@ export class HindsightStatus {
         align: "center",
         gap: "md",
         title: () => {
-          const detail = view().detail;
-          return detail.length > 0 ? detail : undefined;
+          const current = view();
+          const locale = uiLocale(this.ctx);
+          if (current.label === "Unconfigured") return current.detail;
+          return t(
+            "ui.status.tooltip",
+            {
+              detail: current.detail,
+              names: current.names,
+              modes: current.modes,
+              triggers: current.rawTriggers,
+              pending: current.pending,
+            },
+            locale,
+          );
         },
         onAction: (act) => this.handleAction(act),
         children: [
           el(
             "row",
             {
-              gap: "md",
+              gap: "sm",
               align: "center",
               children: [
                 textNode(
                   () => {
                     const current = view();
                     const locale = uiLocale(this.ctx);
-                    return [
+                    const spans = [
                       span("●", current.tone),
-                      span(" Hindsight", "strong"),
-                      span(`: ${t(STATUS_LABEL_KEYS[current.label], undefined, locale)}`, current.tone),
+                      span(" Hindsight ", "strong"),
+                      span(t(STATUS_LABEL_KEYS[current.label], undefined, locale), current.tone),
                     ];
-                  },
-                  { truncate: "end" },
-                ),
-                textNode(
-                  () => {
-                    const current = view();
-                    const locale = uiLocale(this.ctx);
-                    return [
+                    if (current.label === "Unconfigured") return spans;
+                    spans.push(
+                      span(" · ", "dim"),
                       span(t("ui.status.banks", { count: current.banks }, locale), "muted"),
-                      span(t("ui.status.bankNames", { names: current.names }, locale), "dim"),
-                    ];
-                  },
-                  { truncate: "end" },
-                ),
-                textNode(
-                  () => {
-                    const current = view();
-                    const locale = uiLocale(this.ctx);
-                    return [span(t("ui.status.retainQueue", { count: current.pending }, locale), current.pending > 0 ? "warning" : "muted")];
-                  },
-                  { truncate: "end" },
-                ),
-                textNode(
-                  () => {
-                    const current = view();
-                    const locale = uiLocale(this.ctx);
-                    return [
+                      span(" · ", "dim"),
                       span(t("ui.status.modes", { modes: current.modes }, locale), "muted"),
+                      span(" · ", "dim"),
                       span(t("ui.status.passive", { triggers: current.triggers }, locale), "dim"),
-                    ];
+                    );
+                    if (current.pending > 0) {
+                      spans.push(
+                        span(" · ", "dim"),
+                        span(t("ui.status.retainQueue", { count: current.pending }, locale), "warning"),
+                      );
+                    }
+                    return spans;
                   },
                   { truncate: "end" },
                 ),
@@ -196,15 +213,22 @@ export class HindsightStatus {
                   () => t("ui.status.settings", undefined, uiLocale(this.ctx)),
                   "hindsight.status.config",
                   {
-                    title: t("ui.status.settingsTitle", undefined, uiLocale(this.ctx)),
+                    title: () => t("ui.status.settingsTitle", undefined, uiLocale(this.ctx)),
                     onAction: () => this.handleAction("hindsight.status.config"),
                   },
                 ),
                 actionButton(
-                  () => t("ui.status.queue", undefined, uiLocale(this.ctx)),
+                  () => {
+                    const pending = view().pending;
+                    const locale = uiLocale(this.ctx);
+                    return pending > 0
+                      ? t("ui.status.queueBadge", { count: pending }, locale)
+                      : t("ui.status.queue", undefined, locale);
+                  },
                   "hindsight.status.queue",
                   {
-                    title: t("ui.status.queueTitle", undefined, uiLocale(this.ctx)),
+                    tone: () => (view().pending > 0 ? "accent" : undefined),
+                    title: () => t("ui.status.queueTitle", undefined, uiLocale(this.ctx)),
                     onAction: () => this.handleAction("hindsight.status.queue"),
                   },
                 ),
@@ -213,6 +237,7 @@ export class HindsightStatus {
             "actions",
           ),
         ],
+
       },
       "status",
     );

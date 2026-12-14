@@ -21,15 +21,20 @@ export const uiEn = {
   "ui.status.unconfigured": "Unconfigured",
   "ui.status.detail.unconfigured": "Neither config file exists, or the runtime is not initialized yet",
   "ui.status.detail.notProbed": "not probed yet",
-  "ui.status.banks": "Banks: {count}",
-  "ui.status.bankNames": " ({names})",
-  "ui.status.retainQueue": "Retain Queue: {count}",
-  "ui.status.modes": "Modes: {modes}",
-  "ui.status.passive": " · Passive: {triggers}",
-  "ui.status.explicitOnly": "explicit-only",
+  "ui.status.banks": "{count} banks",
+  "ui.status.bankNames": "Banks: {names}",
+  "ui.status.retainQueue": "pending {count}",
+  "ui.status.modes": "{modes}",
+  "ui.status.passive": "{triggers}",
+  "ui.status.trigger.postCompaction": "post-compact",
+  "ui.status.trigger.context": "context",
+  "ui.status.trigger.turnEnd": "turn-end",
+  "ui.status.explicitOnly": "manual",
+  "ui.status.tooltip": "{detail} · Banks: {names} · Modes: {modes} · Passive: {triggers} · Pending: {pending}",
   "ui.status.settings": "⚙️ Settings",
   "ui.status.settingsTitle": "Open basic configuration",
   "ui.status.queue": "📋 Queue",
+  "ui.status.queueBadge": "📋 Queue ({count})",
   "ui.status.queueTitle": "View the local retry queue",
 
   // ── 召回卡片 ──────────────────────────────────────────────
@@ -90,8 +95,14 @@ export const uiEn = {
   "ui.sheet.modes.passive": "Passive: ",
   "ui.sheet.modes.cadence": "Cadence: ",
   "ui.sheet.modes.retainNudge": "Retain nudge",
-  "ui.sheet.modes.hint":
-    "Empty passive set means explicit recall only. Saving atomically patches the project config.",
+  "ui.sheet.modes.hint.off":
+    "Recall is off; explicit reflect and read-only hindsight:// browsing remain available.",
+  "ui.sheet.modes.hint.explicitOnly":
+    "Agent recalls on demand; no automatic background recall triggers are active.",
+  "ui.sheet.modes.hint.compactionOnly":
+    "Agent recalls on demand during normal turns; automatic recall runs only on compaction.",
+  "ui.sheet.modes.hint.turnBased":
+    "Automatic turn-level recall is active; cadence controls whether it runs every turn or every N turns.",
 
   "ui.sheet.locale.title": "Language (locale)",
   "ui.sheet.locale.hint":
@@ -147,20 +158,26 @@ export const uiZh = {
 
   // ── 常驻状态条 ────────────────────────────────────────────
   "ui.status.connected": "已连接",
-  "ui.status.degraded": "异常降级",
+  "ui.status.degraded": "异常",
   "ui.status.unconfigured": "未配置",
   "ui.status.detail.unconfigured": "未找到全局或项目配置文件，插件尚未启动",
   "ui.status.detail.notProbed": "尚未探测",
-  "ui.status.banks": "记忆库：{count}",
-  "ui.status.bankNames": "（{names}）",
-  "ui.status.retainQueue": "待重发：{count}",
-  "ui.status.modes": "模式：{modes}",
-  "ui.status.passive": " · 被动：{triggers}",
-  "ui.status.explicitOnly": "仅显式",
+  "ui.status.banks": "{count} 库",
+  "ui.status.bankNames": "记忆库：{names}",
+  "ui.status.retainQueue": "待发 {count}",
+  "ui.status.modes": "{modes}",
+  "ui.status.passive": "{triggers}",
+  "ui.status.trigger.postCompaction": "压缩后召回",
+  "ui.status.trigger.context": "每轮前",
+  "ui.status.trigger.turnEnd": "回合末",
+  "ui.status.explicitOnly": "手动",
+  "ui.status.tooltip": "{detail} · 记忆库：{names} · 模式：{modes} · 被动：{triggers} · 待发：{pending}",
   "ui.status.settings": "⚙️ 设置",
   "ui.status.settingsTitle": "打开基础配置",
   "ui.status.queue": "📋 队列",
+  "ui.status.queueBadge": "📋 队列 ({count})",
   "ui.status.queueTitle": "查看本地重试队列",
+
 
   // ── 召回卡片 ──────────────────────────────────────────────
   "ui.message.antiPattern": "反模式：",
@@ -215,7 +232,12 @@ export const uiZh = {
   "ui.sheet.modes.passive": "被动：",
   "ui.sheet.modes.cadence": "频率：",
   "ui.sheet.modes.retainNudge": "沉淀提醒",
-  "ui.sheet.modes.hint": "不勾选被动触发时仅手动召回；保存时只更新项目配置里的改动项。",
+  "ui.sheet.modes.hint.off": "已关闭召回（显式 reflect 与只读 hindsight:// 浏览仍可用）。",
+  "ui.sheet.modes.hint.explicitOnly": "平时完全由 Agent 按需主动召回，不启用任何自动触发。",
+  "ui.sheet.modes.hint.compactionOnly": "平时由 Agent 主动召回，仅在上下文压缩时自动后台衔接。",
+  "ui.sheet.modes.hint.turnBased": "已开启按轮自动召回；「频率」控制每轮触发还是每 N 轮触发。",
+
+
 
   "ui.sheet.locale.title": "界面语言 (locale)",
   "ui.sheet.locale.hint":

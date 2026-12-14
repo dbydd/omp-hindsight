@@ -412,7 +412,7 @@ describe("plugin/ui: reactive pi-tui 组件渲染", () => {
     expect(status.node.props().role).toBe("omp.widget.hindsight");
     const metrics = status.node.children()[0];
     expect(metrics?.kind).toBe("row");
-    expect(metrics?.children().length).toBe(4);
+    expect(metrics?.children().length).toBe(1);
 
     status.dispose();
   });
