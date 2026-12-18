@@ -6,10 +6,18 @@
  */
 
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { getOwner, onCleanup, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { getOwner, nativeRendering, onCleanup, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { resolveLocale, t, type Locale } from "../../core/i18n.ts";
 import { probeRuntime, runtimeFor } from "../runtime.ts";
-import { actionButton, el, span, textNode } from "./overlay-helpers.ts";
+import {
+  actionButton,
+  buttonWidth,
+  el,
+  flattenInlineText,
+  span,
+  type TerminalViewport,
+  textNode,
+} from "./overlay-helpers.ts";
 import { openHindsightSheet, type SheetHost } from "./sheet.ts";
 
 const WIDGET_KEY = "hindsight";
@@ -56,6 +64,7 @@ export class HindsightStatus {
   constructor(
     private readonly ctx: ExtensionContext,
     private readonly host: SheetHost,
+    private readonly viewport?: TerminalViewport,
   ) {
     this.#viewSignal = signal<StatusView>(this.#snapshot());
     this.node = this.#buildNode();
@@ -140,13 +149,31 @@ export class HindsightStatus {
 
   #buildNode(): UiNode<"row"> {
     const view = this.#viewSignal;
+    const settingsLabel = () => t("ui.status.settings", undefined, uiLocale(this.ctx));
+    const queueLabel = () => {
+      const pending = view().pending;
+      const locale = uiLocale(this.ctx);
+      return pending > 0
+        ? t("ui.status.queueBadge", { count: pending }, locale)
+        : t("ui.status.queue", undefined, locale);
+    };
+    // pi-tui's `row` painter shrinks children right-to-left when overflow occurs. Keep `actions`
+    // unshrunk so `metrics` truncates first, except on ultra-narrow viewports where buttons alone
+    // would exceed the terminal width.
+    const actionsShrink = () => {
+      if (nativeRendering()) return 0;
+      if (this.viewport === undefined) return 0;
+      const cols = this.viewport.size().columns;
+      const needed = buttonWidth(settingsLabel()) + 1 + buttonWidth(queueLabel()) + 1;
+      return cols >= needed + 8 ? 0 : 1;
+    };
     return el(
       "row",
       {
         role: "omp.widget.hindsight",
         justify: "between",
         align: "center",
-        gap: "md",
+        gap: () => (nativeRendering() ? "md" : "sm"),
         title: () => {
           const current = view();
           const locale = uiLocale(this.ctx);
@@ -170,6 +197,8 @@ export class HindsightStatus {
             {
               gap: "sm",
               align: "center",
+              grow: 1,
+              shrink: 1,
               children: [
                 textNode(
                   () => {
@@ -185,9 +214,9 @@ export class HindsightStatus {
                       span(" · ", "dim"),
                       span(t("ui.status.banks", { count: current.banks }, locale), "muted"),
                       span(" · ", "dim"),
-                      span(t("ui.status.modes", { modes: current.modes }, locale), "muted"),
+                      span(flattenInlineText(t("ui.status.modes", { modes: current.modes }, locale)), "muted"),
                       span(" · ", "dim"),
-                      span(t("ui.status.passive", { triggers: current.triggers }, locale), "dim"),
+                      span(flattenInlineText(t("ui.status.passive", { triggers: current.triggers }, locale)), "dim"),
                     );
                     if (current.pending > 0) {
                       spans.push(
@@ -197,7 +226,7 @@ export class HindsightStatus {
                     }
                     return spans;
                   },
-                  { truncate: "end" },
+                  { truncate: "end", grow: 1, shrink: 1 },
                 ),
               ],
             },
@@ -208,9 +237,10 @@ export class HindsightStatus {
             {
               gap: "sm",
               align: "center",
+              shrink: actionsShrink,
               children: [
                 actionButton(
-                  () => t("ui.status.settings", undefined, uiLocale(this.ctx)),
+                  settingsLabel,
                   "hindsight.status.config",
                   {
                     title: () => t("ui.status.settingsTitle", undefined, uiLocale(this.ctx)),
@@ -218,13 +248,7 @@ export class HindsightStatus {
                   },
                 ),
                 actionButton(
-                  () => {
-                    const pending = view().pending;
-                    const locale = uiLocale(this.ctx);
-                    return pending > 0
-                      ? t("ui.status.queueBadge", { count: pending }, locale)
-                      : t("ui.status.queue", undefined, locale);
-                  },
+                  queueLabel,
                   "hindsight.status.queue",
                   {
                     tone: () => (view().pending > 0 ? "accent" : undefined),
@@ -258,9 +282,9 @@ export function attachStatus(ctx: ExtensionContext, host: SheetHost): () => void
   let component: HindsightStatus | undefined;
   ctx.ui.setWidget(
     WIDGET_KEY,
-    () => {
+    (ui) => {
       component?.dispose();
-      const status = new HindsightStatus(ctx, host);
+      const status = new HindsightStatus(ctx, host, ui);
       component = status;
       if (getOwner()) onCleanup(() => status.dispose());
       return status.node;

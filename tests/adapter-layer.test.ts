@@ -5,12 +5,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { ExtensionAPI, ExtensionContext, ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
 import { parseInternalUrl, type ResolveContext } from "@oh-my-pi/pi-coding-agent/internal-urls";
-import { isUiNode } from "@oh-my-pi/pi-tui";
+import { isUiNode, signal } from "@oh-my-pi/pi-tui";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TOOL_PARAMETERS } from "../ssot/spec.ts";
 import {
+  bindRuntime,
   loadConfig,
   getRuntime,
   setRuntime,
@@ -24,7 +28,7 @@ import { buildAdaptiveRecallQuery, DebounceTracker, RECALL_HANDLE_MESSAGE_TYPE }
 import { registerMessageRenderer } from "../src/plugin/ui/index.ts";
 import { HindsightStatus } from "../src/plugin/ui/status.ts";
 import { HindsightSheet } from "../src/plugin/ui/sheet.ts";
-import { renderRecallMessage } from "../src/plugin/ui/message.ts";
+import { buildRecallMessageNode, renderRecallMessage } from "../src/plugin/ui/message.ts";
 import { parseConfig } from "../src/core/config.ts";
 import { HindsightHttpClient } from "../src/core/client.ts";
 import { RetryQueue } from "../src/core/queue.ts";
@@ -537,5 +541,207 @@ describe("plugin/ui: reactive pi-tui 组件渲染", () => {
       expect(rendered.props().role).toBe("hindsight.recall.handle");
       expect(rendered.children().length).toBe(7);
     }
+  });
+
+  test("非 Tern TUI: HindsightStatus 在常见与极窄终端宽度下既不溢出也不挤压右侧按钮", () => {
+    const parsed = parseConfig({
+      baseUrl: "http://127.0.0.1:8888",
+      locale: "zh",
+      passiveTriggers: ["post-compaction", "context", "turn-end"],
+      banks: [
+        { id: "vault", bankId: "vault", access: "read-write", retain: { scopes: "combined" } },
+        { id: "project", bankId: "project", access: "read-write", retain: { scopes: "combined" } },
+      ],
+    });
+    if (!parsed.ok) throw new Error(JSON.stringify(parsed.problems));
+
+    const ctx = {
+      cwd: tempDir,
+      agent: { id: "main-tui", kind: "main", name: "main", depth: 0 },
+      sessionManager: {
+        getSessionId: () => "sess-tui-status",
+        getSessionFile: () => undefined,
+        getLeafId: () => null,
+        getHeader: () => null,
+      },
+      hasUI: true,
+    } as unknown as ExtensionContext;
+    const runtime = new HindsightPluginRuntime({
+      config: parsed.config,
+      cwd: tempDir,
+      paths: { global: "", project: "" },
+      loaded: [],
+      mainSessionId: "sess-tui-status",
+    });
+    runtime.status = { healthy: true, version: "0.4.0" };
+    bindRuntime(ctx, runtime);
+
+    const host = { startRuntime: async () => runtime, drainRetryQueue: async () => null };
+    for (const width of [25, 40, 60, 80, 100, 120]) {
+      const status = new HindsightStatus(ctx, host, { size: () => ({ columns: width, rows: 24 }) });
+      try {
+        const block = renderBlock(status.node, width, { theme: PLAIN_THEME });
+        expect(block.rows.length).toBe(1);
+        expect(visibleWidth(block.rows[0]!)).toBeLessThanOrEqual(width);
+        if (width >= 40) {
+          expect(block.rows[0]).toContain("[ ⚙️ 设置 ]");
+          expect(block.rows[0]).toContain("[ 📋 队列 ]");
+        }
+      } finally {
+        status.dispose();
+      }
+    }
+  });
+
+  test("非 Tern TUI: HindsightSheet 配置页与重试队列页按视口裁剪、换行且可滚动，不溢出终端边界", async () => {
+    const parsed = parseConfig({
+      baseUrl: "http://127.0.0.1:8888",
+      locale: "zh",
+      passiveTriggers: ["post-compaction", "context", "turn-end"],
+      banks: [
+        { id: "vault", bankId: "vault", access: "read-write", retain: { scopes: "combined" } },
+        { id: "project", bankId: "project", access: "read-write", retain: { scopes: "combined" } },
+      ],
+    });
+    if (!parsed.ok) throw new Error(JSON.stringify(parsed.problems));
+
+    const ctx = {
+      cwd: tempDir,
+      agent: { id: "main-sheet", kind: "main", name: "main", depth: 0 },
+      sessionManager: {
+        getSessionId: () => "sess-tui-sheet",
+        getSessionFile: () => undefined,
+        getLeafId: () => null,
+        getHeader: () => null,
+      },
+      hasUI: true,
+    } as unknown as ExtensionContext;
+    const runtime = new HindsightPluginRuntime({
+      config: parsed.config,
+      cwd: tempDir,
+      paths: { global: "", project: "" },
+      loaded: [],
+      mainSessionId: "sess-tui-sheet",
+    });
+    runtime.status = { healthy: true, version: "0.4.0" };
+    // 构造多条带超长报错的待重发与损坏条目，验证队列页纵向滚动与重发按钮保活。
+    (runtime as unknown as { queue: unknown }).queue = {
+      pendingPath: join(tempDir, ".omp", "retry-queue", "pending"),
+      inspect: async () => ({
+        pending: Array.from({ length: 12 }, (_, index) => ({
+          id: `retry-item-${index + 1}`,
+          bank: "vault",
+          state: "pending",
+          attempts: index + 1,
+          lastError: `ECONNREFUSED 127.0.0.1:8888 ${"retry detail ".repeat(12)}`,
+        })),
+        failed: [],
+        corrupt: ["corrupt-001.json"],
+      }),
+    };
+    bindRuntime(ctx, runtime);
+
+    const viewportSize = signal({ columns: 80, rows: 24 });
+    const sheet = new HindsightSheet(
+      () => {},
+      ctx,
+      { startRuntime: async () => runtime, drainRetryQueue: async () => null },
+      "config",
+      { size: () => viewportSize() },
+    );
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      // 80x24 配置页：总行数不超 24，底部操作按钮可见，且有滚动条。
+      const config80 = renderBlock(sheet.node, 80, { theme: PLAIN_THEME });
+      expect(config80.rows.length).toBeLessThanOrEqual(24);
+      for (const row of config80.rows) expect(visibleWidth(row)).toBeLessThanOrEqual(80);
+      const configText80 = config80.rows.join("\n");
+      expect(configText80).toContain("[ 取消 ]");
+      expect(configText80).toContain("[ 保存配置 ]");
+      expect(configText80).toContain("[ ↓ ]");
+
+      // 56x20 窄矮视口：模式按钮自动换行而不被截断成 `[ of…`，且不超 20 行。
+      viewportSize.set({ columns: 56, rows: 20 });
+      const config56 = renderBlock(sheet.node, 56, { theme: PLAIN_THEME });
+      expect(config56.rows.length).toBeLessThanOrEqual(20);
+      for (const row of config56.rows) expect(visibleWidth(row)).toBeLessThanOrEqual(56);
+      const configText56 = config56.rows.join("\n");
+      expect(configText56).toContain("[ off ]");
+      expect(configText56).not.toContain("[ of…");
+      expect(configText56).toContain("[ 保存配置 ]");
+
+      // 连续 Tab 切到下方的 recallModelRole/recallEffort 时自动滚入视口。
+      sheet.handleKey({ id: "tab", kind: "press", raw: "\t" });
+      sheet.handleKey({ id: "tab", kind: "press", raw: "\t" });
+      const afterTab = renderBlock(sheet.node, 56, { theme: PLAIN_THEME });
+      expect(afterTab.rows.length).toBeLessThanOrEqual(20);
+      expect(afterTab.rows.join("\n")).toContain("recallModelRole");
+
+      // 80x24 队列页：重发按钮保活，12 条队列条目按视口分页滚动且不超 24 行。
+      viewportSize.set({ columns: 80, rows: 24 });
+      sheet.selectTab("queue");
+      const queuePage1 = renderBlock(sheet.node, 80, { theme: PLAIN_THEME });
+      expect(queuePage1.rows.length).toBeLessThanOrEqual(24);
+      for (const row of queuePage1.rows) expect(visibleWidth(row)).toBeLessThanOrEqual(80);
+      const queueText1 = queuePage1.rows.join("\n");
+      expect(queueText1).toContain("立即重发");
+      expect(queueText1).toContain("[ 关闭 ]");
+      expect(queueText1).toContain("retry-item-1");
+
+      sheet.handleKey({ id: "pageDown", kind: "press", raw: "" });
+      const queuePage2 = renderBlock(sheet.node, 80, { theme: PLAIN_THEME });
+      expect(queuePage2.rows.length).toBeLessThanOrEqual(24);
+      const queueText2 = queuePage2.rows.join("\n");
+      expect(queueText2).not.toContain("hindsight://queue/retry-item-1\n");
+      expect(queueText2).toContain("retry-item-");
+    } finally {
+      sheet.dispose();
+    }
+  });
+
+  test("非 Tern TUI: 召回卡片在折叠态将多行长查询压平并限制行高，展开态完整展示", () => {
+    const details = {
+      fence: "hindsight_memories",
+      trigger: "context" as const,
+      engine: "programmatic" as const,
+      banks: ["vault"],
+      query: "第一行很长的查询内容\n第二行补充说明\n第三行更多上下文 ".repeat(4),
+      facts: [
+        {
+          id: "f1",
+          bank: "vault",
+          text: "这是召回事实",
+          type: "world",
+          path: "hindsight://vault/facts/f1" as const,
+          chunkPath: "hindsight://vault/chunks/c1" as const,
+          antiPattern: false,
+        },
+      ],
+    };
+    const collapsed = renderBlock(buildRecallMessageNode(details, { expanded: false }), 64, { theme: PLAIN_THEME });
+    const expanded = renderBlock(buildRecallMessageNode(details, { expanded: true }), 64, { theme: PLAIN_THEME });
+
+    for (const row of collapsed.rows) expect(visibleWidth(row)).toBeLessThanOrEqual(64);
+    for (const row of expanded.rows) expect(visibleWidth(row)).toBeLessThanOrEqual(64);
+    // 折叠态：顶框 + 事实 + 证据链接 + 单行查询 + 底框 = 5 行，不含多行查询换行撑开。
+    expect(collapsed.rows.length).toBe(5);
+    expect(expanded.rows.length).toBeGreaterThan(collapsed.rows.length);
+    expect(expanded.rows.join("\n")).toContain("programmatic");
+
+    const handle = {
+      kind: "agent" as const,
+      disposition: "started" as const,
+      requestId: "req-long",
+      agentId: "seeker",
+      jobId: "job-1",
+      anchorId: "compact-1",
+      banks: ["vault"],
+      query: "第一段目的说明\n第二段目的说明\n第三段很长的目的说明 ".repeat(6),
+    };
+    const handleCollapsed = renderBlock(buildRecallMessageNode(handle, { expanded: false }), 64, { theme: PLAIN_THEME });
+    const handleExpanded = renderBlock(buildRecallMessageNode(handle, { expanded: true }), 64, { theme: PLAIN_THEME });
+    for (const row of handleCollapsed.rows) expect(visibleWidth(row)).toBeLessThanOrEqual(64);
+    expect(handleCollapsed.rows.length).toBeLessThan(handleExpanded.rows.length);
   });
 });

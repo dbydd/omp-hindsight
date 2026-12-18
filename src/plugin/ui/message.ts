@@ -1,10 +1,13 @@
 /** Read-only renderer for inline, delegated and native-subagent `hindsight.recall` custom messages. */
 
 import type { MessageRenderer } from "@oh-my-pi/pi-coding-agent";
-import type { UiNode } from "@oh-my-pi/pi-tui";
+import { nativeRendering, type UiNode } from "@oh-my-pi/pi-tui";
 import { currentLocale, t, type Locale } from "../../core/i18n.ts";
 import type { RecallFactDetail, RecallMessageDetails } from "../recall.ts";
-import { el, span, textNode } from "./overlay-helpers.ts";
+import { el, flattenInlineText, span, textNode } from "./overlay-helpers.ts";
+
+const COLLAPSED_FACT_MAX_LINES = 6;
+const COLLAPSED_HANDLE_MAX_LINES = 2;
 
 /** `recall-service`'s passive delivery receipt; the payload emitted as `hindsight.recall.handle`. */
 export interface RecallHandleDetails {
@@ -21,14 +24,22 @@ export interface RecallHandleDetails {
 
 export type RecallCardDetails = RecallMessageDetails | RecallHandleDetails;
 
+export interface RecallCardRenderOptions {
+  readonly expanded?: boolean;
+}
+
 const DISPOSITION_KEYS = {
   started: "ui.message.disposition.started",
   joined: "ui.message.disposition.joined",
   reused: "ui.message.disposition.reused",
 } as const;
 
-export function buildRecallMessageNode(details: RecallCardDetails): UiNode<"card"> {
+export function buildRecallMessageNode(
+  details: RecallCardDetails,
+  options: RecallCardRenderOptions = {},
+): UiNode<"card"> {
   const locale = currentLocale();
+  const expanded = options.expanded === true;
   if (isHandle(details)) {
     return buildHandleMessageNode(
       {
@@ -43,6 +54,7 @@ export function buildRecallMessageNode(details: RecallCardDetails): UiNode<"card
         steer: details.steer,
       },
       locale,
+      expanded,
     );
   }
   if (details.delegation !== undefined) {
@@ -57,14 +69,17 @@ export function buildRecallMessageNode(details: RecallCardDetails): UiNode<"card
         anchor: details.trigger ?? delegation.anchorId,
       },
       locale,
+      expanded,
     );
   }
-  const banks = details.banks.length === 0 ? "—" : details.banks.join(", ");
-  const children: UiNode[] = details.facts.map((fact) =>
-    el(
+  const banks = details.banks.length === 0 ? "—" : flattenInlineText(details.banks.join(", "));
+  const clampTerminal = !nativeRendering() && !expanded;
+  const children: UiNode[] = details.facts.map((fact) => {
+    const path = flattenInlineText(evidencePath(fact));
+    return el(
       "col",
       {
-        gap: "xs",
+        gap: () => (nativeRendering() ? "xs" : "none"),
         role: fact.antiPattern ? "hindsight.recall.antiPattern" : "hindsight.recall.fact",
         tone: fact.antiPattern ? "warning" : undefined,
         children: [
@@ -76,25 +91,26 @@ export function buildRecallMessageNode(details: RecallCardDetails): UiNode<"card
                   : `${fact.type ?? t("ui.message.unknownType", undefined, locale)} · `,
                 fact.antiPattern ? "warning strong" : "muted mono",
               ),
-              span(fact.text.replace(/\s+/g, " ").trim(), fact.antiPattern ? "warning" : undefined),
+              span(flattenInlineText(fact.text), fact.antiPattern ? "warning" : undefined),
             ],
-            { wrap: "word" },
+            clampTerminal ? { wrap: "word", lines: COLLAPSED_FACT_MAX_LINES } : { wrap: "word" },
           ),
-          textNode([span(evidencePath(fact), "link mono", { href: evidencePath(fact) })], { truncate: "end" }),
+          textNode([span(path, "link mono", { href: path })], { truncate: "end", lines: 1 }),
         ],
       },
       `${fact.bank}/${fact.id}`,
-    ),
-  );
+    );
+  });
+  const queryText = flattenInlineText(details.query);
   children.push(
     textNode(
       [
         span(t("ui.message.query", undefined, locale), "muted"),
-        span(details.query, "dim"),
+        span(queryText, "dim"),
         ...(details.trigger === undefined ? [] : [span(` · ${details.trigger}`, "dim")]),
         ...(details.engine === undefined ? [] : [span(` · ${details.engine}`, "dim")]),
       ],
-      { truncate: "end" },
+      expanded ? { wrap: "word" } : { truncate: "end", lines: 1 },
     ),
   );
   return el("card", {
@@ -109,9 +125,9 @@ export function buildRecallMessageNode(details: RecallCardDetails): UiNode<"card
   });
 }
 
-export const renderRecallMessage: MessageRenderer<RecallCardDetails> = (message) => {
+export const renderRecallMessage: MessageRenderer<RecallCardDetails> = (message, options) => {
   const details = message.details;
-  return details === undefined ? undefined : buildRecallMessageNode(details);
+  return details === undefined ? undefined : buildRecallMessageNode(details, options);
 };
 
 function isHandle(details: RecallCardDetails): details is RecallHandleDetails {
@@ -131,9 +147,16 @@ function buildHandleMessageNode(
     readonly steer?: string;
   },
   locale: Locale,
+  expanded: boolean,
 ): UiNode<"card"> {
-  const steer = card.steer ?? `write({ path: "agent://${card.agentId}", content: "..." })`;
-  const anchor = card.anchor ?? t("ui.message.recallFallback", undefined, locale);
+  const agentId = flattenInlineText(card.agentId);
+  const jobId = card.jobId === undefined ? undefined : flattenInlineText(card.jobId);
+  const steer = flattenInlineText(card.steer ?? `write({ path: "agent://${agentId}", content: "..." })`);
+  const anchor = flattenInlineText(card.anchor ?? t("ui.message.recallFallback", undefined, locale));
+  const query = card.query === undefined ? undefined : flattenInlineText(card.query);
+  const banks = card.banks === undefined ? undefined : flattenInlineText(card.banks.join(", "));
+  const clampTerminal = !nativeRendering() && !expanded;
+  const wrappedAttrs = clampTerminal ? { wrap: "word" as const, lines: COLLAPSED_HANDLE_MAX_LINES } : { wrap: "word" as const };
   return el("card", {
     role: card.role,
     tone: "accent",
@@ -146,20 +169,20 @@ function buildHandleMessageNode(
       textNode(
         [
           span(t(DISPOSITION_KEYS[card.disposition], undefined, locale), "accent strong"),
-          span(t("ui.message.request", { id: card.requestId }, locale), "muted"),
+          span(t("ui.message.request", { id: flattenInlineText(card.requestId) }, locale), "muted"),
         ],
         { wrap: "word" },
       ),
-      textNode([span(`agent://${card.agentId}`, "link mono", { href: `agent://${card.agentId}` })], { truncate: "end" }),
-      ...(card.jobId === undefined ? [] : [textNode([span(`proc://${card.jobId}`, "link mono", { href: `proc://${card.jobId}` })], { truncate: "end" })]),
-      ...(card.banks === undefined || card.banks.length === 0 ? [] : [textNode([span(t("ui.message.banks", { banks: card.banks.join(", ") }, locale), "muted")], { truncate: "end" })]),
-      ...(card.query === undefined || card.query.length === 0 ? [] : [textNode([span(t("ui.message.purpose", { query: card.query }, locale), "dim")], { wrap: "word" })]),
-      textNode([span(t("ui.message.steer", { steer }, locale), "dim")], { wrap: "word" }),
-      textNode([span(t("ui.message.keepWorking", undefined, locale), "dim")], { wrap: "word" }),
+      textNode([span(`agent://${agentId}`, "link mono", { href: `agent://${agentId}` })], { truncate: "end", lines: 1 }),
+      ...(jobId === undefined ? [] : [textNode([span(`proc://${jobId}`, "link mono", { href: `proc://${jobId}` })], { truncate: "end", lines: 1 })]),
+      ...(banks === undefined || banks.length === 0 ? [] : [textNode([span(t("ui.message.banks", { banks }, locale), "muted")], { truncate: "end", lines: 1 })]),
+      ...(query === undefined || query.length === 0 ? [] : [textNode([span(t("ui.message.purpose", { query }, locale), "dim")], wrappedAttrs)]),
+      textNode([span(t("ui.message.steer", { steer }, locale), "dim")], wrappedAttrs),
+      textNode([span(t("ui.message.keepWorking", undefined, locale), "dim")], wrappedAttrs),
     ],
   });
 }
 
 function evidencePath(fact: RecallFactDetail): string {
-  return fact.chunkPath ?? fact.path;
+  return fact.chunkPath ?? fact.path ?? "";
 }

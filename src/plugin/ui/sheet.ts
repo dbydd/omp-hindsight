@@ -14,6 +14,7 @@ import {
   nativeRendering,
   onCleanup,
   type PasteEvent,
+  type Signal,
   signal,
   type TextEdit,
   type UiNode,
@@ -33,16 +34,37 @@ import {
   actionBar,
   actionButton,
   applyLineEdit,
+  buttonWidth,
+  displayWidth,
   editLineKey,
   el,
+  flattenInlineText,
   type LineValue,
   segmentedTabs,
   span,
+  type TerminalViewport,
   textNode,
+  wrappedLines,
 } from "./overlay-helpers.ts";
 
 /** overlay 的角色名：Tern 按它挑玻璃板的样式。 */
 const SHEET_ROLE = "hindsight.sheet";
+const TERMINAL_NOTICE_MAX_LINES = 2;
+const TERMINAL_HINT_MAX_LINES = 2;
+const TERMINAL_PATHS_MAX_LINES = 3;
+const TERMINAL_ERROR_MAX_LINES = 2;
+
+interface ScrollItem {
+  readonly key: string;
+  readonly rows: number;
+  readonly node: JSXNode;
+  readonly field?: TextFieldName;
+}
+
+interface ChoiceButtonSpec {
+  readonly label: string;
+  readonly node: JSXNode;
+}
 
 /**
  * 保存与重发都要动会话级运行时，而运行时归生命周期装配；这两件事由入口注入，
@@ -119,8 +141,8 @@ export async function openHindsightSheet(
   sheetOpen = true;
   try {
     await ctx.ui.custom<void>(
-      (_ui, _theme, _keybindings, done) => {
-        const sheet = new HindsightSheet(() => done(), ctx, host, tab);
+      (ui, _theme, _keybindings, done) => {
+        const sheet = new HindsightSheet(() => done(), ctx, host, tab, ui);
         if (getOwner()) onCleanup(() => sheet.dispose());
         return sheet.node;
       },
@@ -155,6 +177,15 @@ export class HindsightSheet {
   readonly #saving = signal(false);
   readonly #draining = signal(false);
   readonly #notice = signal<NoticeState | undefined>(undefined);
+  readonly #configScroll = signal(0);
+  readonly #queueScroll = signal(0);
+  #lastMaxScroll = 0;
+  #lastVisibleStart = 0;
+  #lastVisibleEnd = 0;
+  #lastVisibleCount = 1;
+  #lastWindowBudget = 0;
+  #lastItemHeights: readonly number[] = [];
+  #lastFieldIndices = new Map<TextFieldName, number>();
   #disposed = false;
 
   constructor(
@@ -162,6 +193,7 @@ export class HindsightSheet {
     private readonly ctx: ExtensionContext,
     private readonly host: SheetHost,
     tab: SheetTab,
+    private readonly viewport?: TerminalViewport,
   ) {
     const config = runtimeFor(this.ctx)?.config;
     this.#tab = signal<SheetTab>(tab);
@@ -428,9 +460,20 @@ export class HindsightSheet {
       }
       return;
     }
+    if (act === "hindsight.sheet.scroll.up") {
+      this.#scrollBy(-1);
+      return;
+    }
+    if (act === "hindsight.sheet.scroll.down") {
+      this.#scrollBy(1);
+      return;
+    }
     if (act.startsWith("hindsight.sheet.field.")) {
       const name = act.slice("hindsight.sheet.field.".length);
-      if (isTextField(name) && this.#visibleTextFields().includes(name)) this.#active.set(name);
+      if (isTextField(name) && this.#visibleTextFields().includes(name)) {
+        this.#active.set(name);
+        this.#ensureFieldVisible(name);
+      }
     }
   }
 
@@ -444,6 +487,14 @@ export class HindsightSheet {
       void this.#save();
       return true;
     }
+    if (!nativeRendering() && (key.id === "up" || key.id === "down" || key.id === "pageUp" || key.id === "pageDown")) {
+      const page = Math.max(1, this.#lastVisibleCount);
+      if (key.id === "up") this.#scrollBy(-1);
+      else if (key.id === "down") this.#scrollBy(1);
+      else if (key.id === "pageUp") this.#scrollBy(-page);
+      else this.#scrollBy(page);
+      return true;
+    }
     if (key.id === "tab" || key.id === "shift+tab") {
       if (this.#tab.peek() === "config") {
         const visible = this.#visibleTextFields();
@@ -451,7 +502,10 @@ export class HindsightSheet {
         const current = this.#active.peek();
         const idx = Math.max(0, visible.indexOf(current));
         const next = visible[(idx + step) % visible.length];
-        if (next !== undefined) this.#active.set(next);
+        if (next !== undefined) {
+          this.#active.set(next);
+          this.#ensureFieldVisible(next);
+        }
       } else {
         this.#tab.set("config");
       }
@@ -463,6 +517,219 @@ export class HindsightSheet {
     if (edited === undefined) return false;
     this.#setFieldLine(active, edited);
     return true;
+  }
+
+  #scrollSignal() {
+    return this.#tab.peek() === "queue" ? this.#queueScroll : this.#configScroll;
+  }
+
+  #scrollBy(delta: number): void {
+    const scroll = this.#scrollSignal();
+    const current = Math.min(scroll.peek(), this.#lastMaxScroll);
+    const next = Math.max(0, Math.min(this.#lastMaxScroll, current + delta));
+    if (next !== scroll.peek()) scroll.set(next);
+  }
+
+  #ensureFieldVisible(name: TextFieldName): void {
+    if (nativeRendering() || this.viewport === undefined) return;
+    const idx = this.#lastFieldIndices.get(name);
+    if (idx === undefined) return;
+    if (idx < this.#lastVisibleStart) {
+      this.#configScroll.set(idx);
+      return;
+    }
+    const budget = this.#lastWindowBudget;
+    if (budget <= 0) return;
+    // The newly activated field expands from 1 row to label + input + up to 2 hint lines.
+    const activeRows = Math.min(budget, Math.max(4, this.#lastItemHeights[idx] ?? 4));
+    let usedFromStart = 0;
+    for (let i = this.#lastVisibleStart; i < idx; i += 1) {
+      usedFromStart += this.#lastItemHeights[i] ?? 1;
+    }
+    if (idx >= this.#lastVisibleEnd || usedFromStart + activeRows > budget) {
+      let used = activeRows;
+      let start = idx;
+      while (start > 0 && used + (this.#lastItemHeights[start - 1] ?? 1) <= budget) {
+        start -= 1;
+        used += this.#lastItemHeights[start] ?? 1;
+      }
+      this.#configScroll.set(start);
+    }
+  }
+
+  #terminalSize(): { readonly columns: number; readonly rows: number } | undefined {
+    if (nativeRendering() || this.viewport === undefined) return undefined;
+    return this.viewport.size();
+  }
+
+  #innerWidth(): number {
+    const size = this.#terminalSize();
+    return Math.max(16, (size?.columns ?? 80) - 4);
+  }
+
+  #gap(native: "xs" | "sm" | "md"): "none" | "xs" | "sm" | "md" {
+    return nativeRendering() ? native : "none";
+  }
+
+  /** Available scrollable rows in plain TUI (`undefined` in Tern or when no viewport handle exists). */
+  #bodyBudget(locale: Locale, innerWidth: number, tabFixedRows: number): number | undefined {
+    const size = this.#terminalSize();
+    if (size === undefined) return undefined;
+    const configTab = t("ui.sheet.tab.config", undefined, locale);
+    const queueTab = t("ui.sheet.tab.queue", undefined, locale);
+    const tabsRows = displayWidth(configTab) + displayWidth(queueTab) + 6 <= innerWidth ? 1 : 2;
+    const notice = this.#notice();
+    const noticeRows =
+      notice === undefined ? 0 : Math.min(TERMINAL_NOTICE_MAX_LINES, Math.max(1, wrappedLines(notice.text, innerWidth)));
+    // Top border (1) + tabs + tabFixedRows + notice + footer (1) + bottom border (1).
+    const chrome = 3 + tabsRows + tabFixedRows + noticeRows;
+    return Math.max(1, size.rows - chrome);
+  }
+
+  #windowItems(
+    items: readonly ScrollItem[],
+    budget: number | undefined,
+    scrollSignal: Signal<number>,
+    locale: Locale,
+    innerWidth: number,
+  ): { readonly nodes: JSXNode[]; readonly scrollBar?: UiNode<"row"> } {
+    this.#lastFieldIndices = new Map();
+    for (let i = 0; i < items.length; i += 1) {
+      const field = items[i]!.field;
+      if (field !== undefined) this.#lastFieldIndices.set(field, i);
+    }
+    const heights = items.map((item) => Math.max(1, item.rows));
+    this.#lastItemHeights = heights;
+
+    const totalRows = heights.reduce((sum, h) => sum + h, 0);
+    if (budget === undefined || items.length === 0 || totalRows <= budget) {
+      this.#lastMaxScroll = 0;
+      this.#lastVisibleStart = 0;
+      this.#lastVisibleEnd = items.length;
+      this.#lastVisibleCount = Math.max(1, items.length);
+      this.#lastWindowBudget = budget ?? totalRows;
+      return { nodes: items.map((item) => item.node) };
+    }
+
+    const showBar = budget >= 2;
+    const windowBudget = showBar ? budget - 1 : budget;
+
+    // Earliest start index whose suffix fits completely inside `windowBudget`.
+    let suffix = 0;
+    let maxStart = items.length - 1;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      if (suffix + heights[i]! > windowBudget) break;
+      suffix += heights[i]!;
+      maxStart = i;
+    }
+
+    const rawStart = scrollSignal();
+    const start = Math.max(0, Math.min(rawStart, maxStart));
+    let used = 0;
+    let end = start;
+    while (end < items.length) {
+      const h = heights[end]!;
+      if (end > start && used + h > windowBudget) break;
+      used += h;
+      end += 1;
+    }
+
+    this.#lastMaxScroll = maxStart;
+    this.#lastVisibleStart = start;
+    this.#lastVisibleEnd = end;
+    this.#lastVisibleCount = Math.max(1, end - start);
+    this.#lastWindowBudget = windowBudget;
+
+    const nodes = items.slice(start, end).map((item) => item.node);
+    if (!showBar) return { nodes };
+
+    const upCols = buttonWidth("↑");
+    const downCols = buttonWidth("↓");
+    const buttonsShrink = innerWidth >= upCols + 1 + downCols + 1 + 8 ? 0 : 1;
+    const scrollBar = el(
+      "row",
+      {
+        gap: "sm",
+        align: "center",
+        justify: "between",
+        role: `${SHEET_ROLE}.scroll`,
+        children: [
+          textNode(
+            [
+              span(
+                t("ui.sheet.scroll.range", { from: start + 1, to: end, total: items.length }, locale),
+                "dim",
+              ),
+            ],
+            { truncate: "end", grow: 1, shrink: 1 },
+          ),
+          el(
+            "row",
+            {
+              gap: "sm",
+              align: "center",
+              shrink: buttonsShrink,
+              children: [
+                actionButton("↑", "hindsight.sheet.scroll.up", {
+                  disabled: () => start <= 0,
+                  title: t("ui.sheet.scroll.upTitle", undefined, locale),
+                  onAction: () => this.#scrollBy(-1),
+                }),
+                actionButton("↓", "hindsight.sheet.scroll.down", {
+                  disabled: () => end >= items.length,
+                  title: t("ui.sheet.scroll.downTitle", undefined, locale),
+                  onAction: () => this.#scrollBy(1),
+                }),
+              ],
+            },
+            "scroll-actions",
+          ),
+        ],
+      },
+      "scroll",
+    );
+    return { nodes, scrollBar };
+  }
+
+  #buildChoiceRows(
+    label: string | undefined,
+    buttons: readonly ChoiceButtonSpec[],
+    innerWidth: number,
+    keyPrefix: string,
+  ): { readonly nodes: UiNode<"row">[]; readonly rows: number } {
+    if (nativeRendering()) {
+      const children: JSXNode[] = [];
+      if (label !== undefined) children.push(textNode([span(label, "muted")]));
+      children.push(...buttons.map((button) => button.node));
+      return {
+        nodes: [el("row", { gap: "sm", align: "center", children }, keyPrefix)],
+        rows: 1,
+      };
+    }
+    const rows: UiNode<"row">[] = [];
+    let current: JSXNode[] = [];
+    let used = 0;
+    let rowIndex = 0;
+    if (label !== undefined) {
+      const labelWidth = displayWidth(label);
+      current.push(textNode([span(label, "muted")], { shrink: labelWidth < innerWidth ? 0 : 1 }));
+      used = labelWidth;
+    }
+    for (const button of buttons) {
+      const width = buttonWidth(button.label);
+      const gap = current.length > 0 ? 1 : 0;
+      if (current.length > 0 && used + gap + width > innerWidth) {
+        rows.push(el("row", { gap: "sm", align: "center", children: current }, `${keyPrefix}.${rowIndex++}`));
+        current = [];
+        used = 0;
+      }
+      current.push(button.node);
+      used += (current.length > 1 ? 1 : 0) + width;
+    }
+    if (current.length > 0) {
+      rows.push(el("row", { gap: "sm", align: "center", children: current }, `${keyPrefix}.${rowIndex++}`));
+    }
+    return { nodes: rows, rows: rows.length };
   }
 
   handlePaste(paste: PasteEvent): boolean {
@@ -481,7 +748,7 @@ export class HindsightSheet {
     const body = el(
       "col",
       {
-        gap: "md",
+        gap: () => this.#gap("md"),
         role: `${SHEET_ROLE}.body`,
         children: [
           () => {
@@ -505,7 +772,11 @@ export class HindsightSheet {
           },
           () => {
             const notice = this.#notice();
-            return notice === undefined ? null : textNode([span(notice.text, notice.tone)], { wrap: "word" });
+            if (notice === undefined) return null;
+            return textNode(
+              [span(notice.text, notice.tone)],
+              nativeRendering() ? { wrap: "word" } : { wrap: "word", lines: TERMINAL_NOTICE_MAX_LINES },
+            );
           },
           () => textNode([span(t("ui.sheet.footer", undefined, this.#uiLocale()), "dim")], { truncate: "end" }),
         ],
@@ -520,7 +791,7 @@ export class HindsightSheet {
         size: "md",
         modal: true,
         role: SHEET_ROLE,
-        head: t("ui.sheet.title", undefined, this.#uiLocale()),
+        head: () => t("ui.sheet.title", undefined, this.#uiLocale()),
         onAction: (act) => this.handleAction(act),
         onKey: (key) => this.handleKey(key),
         onPaste: (paste) => this.handlePaste(paste),
@@ -533,22 +804,49 @@ export class HindsightSheet {
   #buildConfig(): UiNode<"col"> {
     const locale = this.#uiLocale();
     const recallMode = this.#recallMode();
-    const renderField = (name: TextFieldName): JSXNode => () =>
-      this.#active() === name ? this.#buildActiveField(name) : this.#buildFieldRow(name);
-    const children: JSXNode[] = [
-      textNode([span(t("ui.sheet.configIntro", undefined, locale), "muted")], { wrap: "word" }),
-      ...CONNECTION_FIELDS.map(renderField),
-      this.#buildModes(),
+    const innerWidth = this.#innerWidth();
+    const budget = this.#bodyBudget(locale, innerWidth, 1);
+    const maxItemRows = budget === undefined ? undefined : Math.max(1, budget >= 2 ? budget - 1 : budget);
+    const active = this.#active();
+    const isTerm = !nativeRendering();
+
+    const fieldItem = (name: TextFieldName): ScrollItem => {
+      if (active === name) {
+        const built = this.#buildActiveField(name, innerWidth, maxItemRows);
+        return { key: `field.${name}`, rows: built.rows, node: built.node, field: name };
+      }
+      return { key: name, rows: 1, node: this.#buildFieldRow(name), field: name };
+    };
+
+    const introText = t("ui.sheet.configIntro", undefined, locale);
+    const introCap = isTerm
+      ? Math.max(1, Math.min(TERMINAL_HINT_MAX_LINES, maxItemRows ?? TERMINAL_HINT_MAX_LINES))
+      : undefined;
+    const introRows = isTerm
+      ? Math.min(introCap!, Math.max(1, wrappedLines(introText, innerWidth)))
+      : 1;
+
+    const items: ScrollItem[] = [
+      {
+        key: "intro",
+        rows: introRows,
+        node: textNode([span(introText, "muted")], introCap === undefined ? { wrap: "word" } : { wrap: "word", lines: introCap }),
+      },
+      ...CONNECTION_FIELDS.map(fieldItem),
+      ...this.#buildModeItems(innerWidth, maxItemRows),
     ];
     if (recallMode === "subagent") {
-      children.push(...SUBAGENT_FIELDS.map(renderField));
+      items.push(...SUBAGENT_FIELDS.map(fieldItem));
     }
-
     if (recallMode !== "off") {
-      children.push(this.#buildBudget());
+      items.push(this.#buildBudgetItem(innerWidth, maxItemRows));
     }
-    children.push(this.#buildLocale());
-    children.push(this.#buildPaths());
+    items.push(this.#buildLocaleItem(innerWidth, maxItemRows));
+    items.push(this.#buildPathsItem(innerWidth, maxItemRows));
+
+    const windowed = this.#windowItems(items, budget, this.#configScroll, locale, innerWidth);
+    const children: JSXNode[] = [...windowed.nodes];
+    if (windowed.scrollBar !== undefined) children.push(windowed.scrollBar);
     children.push(
       actionBar([
         actionButton(t("ui.sheet.cancel", undefined, locale), "hindsight.sheet.cancel", {
@@ -563,35 +861,64 @@ export class HindsightSheet {
         }),
       ]),
     );
-    return el("col", { gap: "sm", role: `${SHEET_ROLE}.config`, children }, "config");
+    return el("col", { gap: () => this.#gap("sm"), role: `${SHEET_ROLE}.config`, children }, "config");
   }
 
-  #buildActiveField(name: TextFieldName): UiNode<"col"> {
+  #buildActiveField(
+    name: TextFieldName,
+    innerWidth: number,
+    maxRows: number | undefined,
+  ): { readonly node: UiNode<"col">; readonly rows: number } {
     const locale = this.#uiLocale();
     const spec = FIELD_SPEC_KEYS[name];
-    return el(
-      "col",
-      {
-        gap: "xs",
-        role: "omp.form.field",
-        children: [
-          textNode([span(t(spec.label, undefined, locale), "strong")], { truncate: "end" }),
-          el(
-            "input",
-            {
-              prompt: "> ",
-              sendable: false,
-              text: () => this.#fields()[name].text,
-              cursor: () => this.#fields()[name].cursor,
-              onEdit: (edit) => this.#applyEdit(name, edit),
-            },
-            `input.${name}`,
-          ),
-          textNode([span(t(spec.hint, undefined, locale), "dim")], { wrap: "word" }),
-        ],
-      },
-      `field.${name}`,
+    const isTerm = !nativeRendering();
+    const hintText = t(spec.hint, undefined, locale);
+    const children: JSXNode[] = [];
+    let rows = 0;
+
+    if (!isTerm || maxRows === undefined || maxRows >= 2) {
+      children.push(textNode([span(t(spec.label, undefined, locale), "strong")], { truncate: "end" }));
+      rows += 1;
+    }
+    children.push(
+      el(
+        "input",
+        {
+          prompt: "> ",
+          sendable: false,
+          text: () => this.#fields()[name].text,
+          cursor: () => this.#fields()[name].cursor,
+          onEdit: (edit) => this.#applyEdit(name, edit),
+        },
+        `input.${name}`,
+      ),
     );
+    rows += 1;
+
+    if (!isTerm || maxRows === undefined || maxRows >= 3) {
+      const hintCap = isTerm
+        ? Math.max(1, Math.min(TERMINAL_HINT_MAX_LINES, maxRows === undefined ? TERMINAL_HINT_MAX_LINES : maxRows - 2))
+        : undefined;
+      children.push(
+        textNode([span(hintText, "dim")], hintCap === undefined ? { wrap: "word" } : { wrap: "word", lines: hintCap }),
+      );
+      rows += isTerm ? Math.min(hintCap!, Math.max(1, wrappedLines(hintText, innerWidth))) : 1;
+    }
+
+    return {
+      node: el(
+        "col",
+        {
+          gap: () => this.#gap("xs"),
+          // In plain TUI, omp's built-in `omp.form.field` role painter injects unconditional blank
+          // spacer rows and ignores `lines` caps; keep the role for Tern native styling only.
+          role: () => (nativeRendering() ? "omp.form.field" : `${SHEET_ROLE}.field`),
+          children,
+        },
+        `field.${name}`,
+      ),
+      rows,
+    };
   }
 
   #buildFieldRow(name: TextFieldName): UiNode<"row"> {
@@ -604,9 +931,15 @@ export class HindsightSheet {
         role: "omp.btn",
         actions: { click: `hindsight.sheet.field.${name}` },
         title: label,
-        onAction: () => this.#active.set(name),
+        onAction: () => {
+          this.#active.set(name);
+          this.#ensureFieldVisible(name);
+        },
         children: textNode(
-          () => [span(label, "strong"), span(`: ${this.#fields()[name].text || t("ui.sheet.empty", undefined, locale)}`, "muted")],
+          () => [
+            span(label, "strong"),
+            span(`: ${flattenInlineText(this.#fields()[name].text) || t("ui.sheet.empty", undefined, locale)}`, "muted"),
+          ],
           { truncate: "end" },
         ),
       },
@@ -614,45 +947,69 @@ export class HindsightSheet {
     );
   }
 
-  #buildBudget(): UiNode<"col"> {
+  #buildBudgetItem(innerWidth: number, maxRows: number | undefined): ScrollItem {
     const locale = this.#uiLocale();
+    const isTerm = !nativeRendering();
     const spec = FIELD_SPEC_KEYS.recallBudget;
-    const buttons = BUDGETS.map((value) =>
-      actionButton(t(BUDGET_LABEL_KEYS[value], undefined, locale), `hindsight.sheet.budget.${value}`, {
-        tone: () => (this.#budget() === value ? "accent" : undefined),
-        title: t(spec.hint, undefined, locale),
-        onAction: () => this.#budget.set(value),
-      }),
-    );
-    return el(
-      "col",
-      {
-        gap: "xs",
-        role: `${SHEET_ROLE}.budget`,
-        children: [
-          textNode(
-            () => [span(t(spec.label, undefined, locale), "strong"), span(`: ${this.#budget()}`, "muted")],
-            { truncate: "end" },
-          ),
-          el("row", { gap: "sm", align: "center", children: buttons }),
-          textNode([span(t(spec.hint, undefined, locale), "dim")], { wrap: "word" }),
-        ],
-      },
-      "budget",
-    );
+    const hintText = t(spec.hint, undefined, locale);
+    const buttons: ChoiceButtonSpec[] = BUDGETS.map((value) => {
+      const label = t(BUDGET_LABEL_KEYS[value], undefined, locale);
+      return {
+        label,
+        node: actionButton(label, `hindsight.sheet.budget.${value}`, {
+          tone: () => (this.#budget() === value ? "accent" : undefined),
+          title: hintText,
+          onAction: () => this.#budget.set(value),
+        }),
+      };
+    });
+    const choiceRows = this.#buildChoiceRows(undefined, buttons, innerWidth, "budget-choices");
+    const children: JSXNode[] = [
+      textNode(
+        () => [span(t(spec.label, undefined, locale), "strong"), span(`: ${this.#budget()}`, "muted")],
+        { truncate: "end" },
+      ),
+      ...choiceRows.nodes,
+    ];
+    let rows = 1 + choiceRows.rows;
+    if (!isTerm || maxRows === undefined || maxRows > rows) {
+      const hintCap = isTerm
+        ? Math.max(1, Math.min(TERMINAL_HINT_MAX_LINES, maxRows === undefined ? TERMINAL_HINT_MAX_LINES : maxRows - rows))
+        : undefined;
+      children.push(
+        textNode([span(hintText, "dim")], hintCap === undefined ? { wrap: "word" } : { wrap: "word", lines: hintCap }),
+      );
+      rows += isTerm ? Math.min(hintCap!, Math.max(1, wrappedLines(hintText, innerWidth))) : 1;
+    }
+    return {
+      key: "budget",
+      rows,
+      node: el(
+        "col",
+        {
+          gap: () => this.#gap("xs"),
+          role: `${SHEET_ROLE}.budget`,
+          children,
+        },
+        "budget",
+      ),
+    };
   }
 
-  #buildModes(): UiNode<"col"> {
+  #buildModeItems(innerWidth: number, maxRows: number | undefined): ScrollItem[] {
     const locale = this.#uiLocale();
+    const isTerm = !nativeRendering();
     const recallMode = this.#recallMode();
     const passiveTriggers = this.#passiveTriggers();
     const usesTurnCadence = this.#usesTurnCadence(recallMode, passiveTriggers);
-    const choices = (values: readonly string[], prefix: string, active: () => string) => values.map((value) =>
-      actionButton(value, `${prefix}.${value}`, {
-        tone: () => active() === value ? "accent" : undefined,
-        onAction: () => this.handleAction(`${prefix}.${value}`),
-      }),
-    );
+    const choiceSpecs = (values: readonly string[], prefix: string, active: () => string): ChoiceButtonSpec[] =>
+      values.map((value) => ({
+        label: value,
+        node: actionButton(value, `${prefix}.${value}`, {
+          tone: () => (active() === value ? "accent" : undefined),
+          onAction: () => this.handleAction(`${prefix}.${value}`),
+        }),
+      }));
     const triggers: PassiveTrigger[] = ["post-compaction", "context", "turn-end"];
     const hintKey = recallMode === "off"
       ? "ui.sheet.modes.hint.off"
@@ -661,168 +1018,318 @@ export class HindsightSheet {
         : passiveTriggers.includes("post-compaction")
           ? "ui.sheet.modes.hint.compactionOnly"
           : "ui.sheet.modes.hint.explicitOnly";
-    const rows: JSXNode[] = [
-      textNode([span(t("ui.sheet.modes.title", undefined, locale), "strong")], { truncate: "end" }),
-      el("row", { gap: "sm", children: [textNode([span(t("ui.sheet.modes.routing", undefined, locale), "muted")]), ...choices(["direct", "hybrid", "judge"], "hindsight.sheet.mode.routing", this.#routingMode)] }),
-      el("row", { gap: "sm", children: [textNode([span(t("ui.sheet.modes.recall", undefined, locale), "muted")]), ...choices(["subagent", "programmatic", "judge", "off"], "hindsight.sheet.mode.recall", this.#recallMode)] }),
-    ];
-    if (recallMode !== "off") {
-      rows.push(
-        el("row", { gap: "sm", children: [textNode([span(t("ui.sheet.modes.passive", undefined, locale), "muted")]), ...triggers.map((trigger) => actionButton(trigger, `hindsight.sheet.trigger.${trigger}`, {
-          tone: () => this.#passiveTriggers().includes(trigger) ? "accent" : undefined,
-          onAction: () => this.handleAction(`hindsight.sheet.trigger.${trigger}`),
-        }))] }),
-      );
-    }
-    if (usesTurnCadence) {
-      rows.push(
-        el("row", { gap: "sm", children: [textNode([span(t("ui.sheet.modes.cadence", undefined, locale), "muted")]), ...choices(["every-turn", "every-n-turns"], "hindsight.sheet.mode.cadence", this.#passiveCadence)] }),
-      );
-    }
-    rows.push(
-      actionButton(t("ui.sheet.modes.retainNudge", undefined, locale), "hindsight.sheet.retain-nudge", {
-        tone: () => this.#retainNudge() ? "accent" : undefined,
-        onAction: () => this.handleAction("hindsight.sheet.retain-nudge"),
-      }),
-      textNode([span(t(hintKey, undefined, locale), "dim")], { wrap: "word" }),
+
+    const routing = this.#buildChoiceRows(
+      t("ui.sheet.modes.routing", undefined, locale),
+      choiceSpecs(["direct", "hybrid", "judge"], "hindsight.sheet.mode.routing", this.#routingMode),
+      innerWidth,
+      "routing",
     );
-    return el("col", { gap: "sm", role: `${SHEET_ROLE}.modes`, children: rows }, "modes");
+    const recall = this.#buildChoiceRows(
+      t("ui.sheet.modes.recall", undefined, locale),
+      choiceSpecs(["subagent", "programmatic", "judge", "off"], "hindsight.sheet.mode.recall", this.#recallMode),
+      innerWidth,
+      "recall",
+    );
+    const passive = recallMode !== "off"
+      ? this.#buildChoiceRows(
+          t("ui.sheet.modes.passive", undefined, locale),
+          triggers.map((trigger) => ({
+            label: trigger,
+            node: actionButton(trigger, `hindsight.sheet.trigger.${trigger}`, {
+              tone: () => (this.#passiveTriggers().includes(trigger) ? "accent" : undefined),
+              onAction: () => this.handleAction(`hindsight.sheet.trigger.${trigger}`),
+            }),
+          })),
+          innerWidth,
+          "passive",
+        )
+      : undefined;
+    const cadence = usesTurnCadence
+      ? this.#buildChoiceRows(
+          t("ui.sheet.modes.cadence", undefined, locale),
+          choiceSpecs(["every-turn", "every-n-turns"], "hindsight.sheet.mode.cadence", this.#passiveCadence),
+          innerWidth,
+          "cadence",
+        )
+      : undefined;
+    const nudgeBtn = actionButton(t("ui.sheet.modes.retainNudge", undefined, locale), "hindsight.sheet.retain-nudge", {
+      tone: () => (this.#retainNudge() ? "accent" : undefined),
+      onAction: () => this.handleAction("hindsight.sheet.retain-nudge"),
+    });
+    const hintText = t(hintKey, undefined, locale);
+    const hintCap = isTerm
+      ? Math.max(1, Math.min(TERMINAL_HINT_MAX_LINES, maxRows ?? TERMINAL_HINT_MAX_LINES))
+      : undefined;
+    const hintNode = textNode(
+      [span(hintText, "dim")],
+      hintCap === undefined ? { wrap: "word" } : { wrap: "word", lines: hintCap },
+    );
+
+    if (!isTerm) {
+      const rows: JSXNode[] = [
+        textNode([span(t("ui.sheet.modes.title", undefined, locale), "strong")], { truncate: "end" }),
+        ...routing.nodes,
+        ...recall.nodes,
+        ...(passive?.nodes ?? []),
+        ...(cadence?.nodes ?? []),
+        nudgeBtn,
+        hintNode,
+      ];
+      return [
+        {
+          key: "modes",
+          rows: rows.length,
+          node: el("col", { gap: "sm", role: `${SHEET_ROLE}.modes`, children: rows }, "modes"),
+        },
+      ];
+    }
+
+    // In plain TUI, emit fine-grained mode rows so narrow/short viewports scroll smoothly without losing controls.
+    const items: ScrollItem[] = [
+      {
+        key: "modes.title",
+        rows: 1,
+        node: textNode([span(t("ui.sheet.modes.title", undefined, locale), "strong")], { truncate: "end" }, "modes.title"),
+      },
+      ...routing.nodes.map((node, i) => ({ key: `modes.routing.${i}`, rows: 1, node })),
+      ...recall.nodes.map((node, i) => ({ key: `modes.recall.${i}`, rows: 1, node })),
+    ];
+    if (passive !== undefined) {
+      items.push(...passive.nodes.map((node, i) => ({ key: `modes.passive.${i}`, rows: 1, node })));
+    }
+    if (cadence !== undefined) {
+      items.push(...cadence.nodes.map((node, i) => ({ key: `modes.cadence.${i}`, rows: 1, node })));
+    }
+    items.push(
+      { key: "modes.nudge", rows: 1, node: nudgeBtn },
+      {
+        key: "modes.hint",
+        rows: Math.min(hintCap!, Math.max(1, wrappedLines(hintText, innerWidth))),
+        node: hintNode,
+      },
+    );
+    return items;
   }
 
   /** 语言选择：点击即改预览语言，保存时写回项目配置。 */
-  #buildLocale(): UiNode<"col"> {
+  #buildLocaleItem(innerWidth: number, maxRows: number | undefined): ScrollItem {
     const locale = this.#uiLocale();
+    const isTerm = !nativeRendering();
     const setting = this.#locale();
+    const hintText = t("ui.sheet.locale.hint", undefined, locale);
     const options: ReadonlyArray<{ readonly value: LocaleSetting; readonly tip: "ui.sheet.locale.autoTip" | "ui.sheet.locale.enTip" | "ui.sheet.locale.zhTip" }> = [
       { value: "auto", tip: "ui.sheet.locale.autoTip" },
       { value: "en", tip: "ui.sheet.locale.enTip" },
       { value: "zh", tip: "ui.sheet.locale.zhTip" },
     ];
-    return el(
-      "col",
-      {
-        gap: "xs",
-        role: `${SHEET_ROLE}.locale`,
-        children: [
-          textNode([span(t("ui.sheet.locale.title", undefined, locale), "strong")], { truncate: "end" }),
-          el(
-            "row",
-            {
-              gap: "sm",
-              align: "center",
-              children: options.map((option) =>
-                actionButton(option.value, `hindsight.sheet.locale.${option.value}`, {
-                  tone: () => (setting === option.value ? "accent" : undefined),
-                  title: t(option.tip, undefined, locale),
-                  onAction: () => this.#locale.set(option.value),
-                }),
-              ),
-            },
-          ),
-          textNode([span(t("ui.sheet.locale.hint", undefined, locale), "dim")], { wrap: "word" }),
-        ],
-      },
-      "locale",
+    const choiceRows = this.#buildChoiceRows(
+      undefined,
+      options.map((option) => ({
+        label: option.value,
+        node: actionButton(option.value, `hindsight.sheet.locale.${option.value}`, {
+          tone: () => (setting === option.value ? "accent" : undefined),
+          title: t(option.tip, undefined, locale),
+          onAction: () => this.#locale.set(option.value),
+        }),
+      })),
+      innerWidth,
+      "locale-choices",
     );
+    const children: JSXNode[] = [
+      textNode([span(t("ui.sheet.locale.title", undefined, locale), "strong")], { truncate: "end" }),
+      ...choiceRows.nodes,
+    ];
+    let rows = 1 + choiceRows.rows;
+    if (!isTerm || maxRows === undefined || maxRows > rows) {
+      const hintCap = isTerm
+        ? Math.max(1, Math.min(TERMINAL_HINT_MAX_LINES, maxRows === undefined ? TERMINAL_HINT_MAX_LINES : maxRows - rows))
+        : undefined;
+      children.push(
+        textNode([span(hintText, "dim")], hintCap === undefined ? { wrap: "word" } : { wrap: "word", lines: hintCap }),
+      );
+      rows += isTerm ? Math.min(hintCap!, Math.max(1, wrappedLines(hintText, innerWidth))) : 1;
+    }
+    return {
+      key: "locale",
+      rows,
+      node: el(
+        "col",
+        {
+          gap: () => this.#gap("xs"),
+          role: `${SHEET_ROLE}.locale`,
+          children,
+        },
+        "locale",
+      ),
+    };
   }
 
   /** 只读门牌：让用户知道这些配置与记忆库在资源树里对应哪几条路径。 */
-  #buildPaths(): UiNode<"text"> {
+  #buildPathsItem(innerWidth: number, maxRows: number | undefined): ScrollItem {
     const locale = this.#uiLocale();
+    const isTerm = !nativeRendering();
     const runtime = runtimeFor(this.ctx);
     const paths = ["hindsight://", "hindsight://plugin/config"];
     if (runtime !== undefined) {
       for (const bank of runtime.config.banks) paths.push(`hindsight://${bank.id}`);
     }
-    return textNode([span(t("ui.sheet.paths", undefined, locale), "muted"), span(` ${paths.join("  ")}`, "mono dim")], {
-      wrap: "word",
-    });
+    const label = t("ui.sheet.paths", undefined, locale);
+    const joined = ` ${paths.join("  ")}`;
+    const cap = isTerm
+      ? Math.max(1, Math.min(TERMINAL_PATHS_MAX_LINES, maxRows ?? TERMINAL_PATHS_MAX_LINES))
+      : undefined;
+    const rows = isTerm ? Math.min(cap!, Math.max(1, wrappedLines(`${label}${joined}`, innerWidth))) : 1;
+    return {
+      key: "paths",
+      rows,
+      node: textNode(
+        [span(label, "muted"), span(joined, "mono dim")],
+        cap === undefined ? { wrap: "word" } : { wrap: "word", lines: cap },
+      ),
+    };
   }
 
   #buildQueue(): UiNode<"col"> {
     const locale = this.#uiLocale();
     const runtime = runtimeFor(this.ctx);
+    const innerWidth = this.#innerWidth();
+    const budget = this.#bodyBudget(locale, innerWidth, 2);
+    const maxItemRows = budget === undefined ? undefined : Math.max(1, budget >= 2 ? budget - 1 : budget);
+    const resendLabel = () =>
+      this.#draining()
+        ? t("ui.sheet.queue.resending", undefined, locale)
+        : t("ui.sheet.queue.resend", undefined, locale);
+    const resendShrink = () => {
+      if (nativeRendering()) return 0;
+      const needed = buttonWidth(resendLabel(), "refresh") + 1;
+      return innerWidth >= needed + 8 ? 0 : 1;
+    };
+
+    const items = this.#buildQueueItems(locale, innerWidth, maxItemRows);
+    const windowed = this.#windowItems(items, budget, this.#queueScroll, locale, innerWidth);
+    const children: JSXNode[] = [
+      el("row", {
+        gap: () => (nativeRendering() ? "md" : "sm"),
+        align: "center",
+        children: [
+          textNode(
+            [
+              span(t("ui.sheet.queue.heading", undefined, locale), "muted"),
+              span(` ${flattenInlineText(runtime?.queue.pendingPath ?? ".omp/retry-queue/pending")}`, "mono dim"),
+            ],
+            { truncate: "end", grow: 1, shrink: 1 },
+          ),
+          actionButton(
+            resendLabel,
+            "hindsight.sheet.drain",
+            {
+              icon: "refresh",
+              busy: () => this.#draining(),
+              disabled: () =>
+                runtimeFor(this.ctx) === undefined
+                  ? t("ui.sheet.queue.runtimeMissing", undefined, locale)
+                  : this.#draining()
+                    ? t("ui.sheet.queue.resending", undefined, locale)
+                    : undefined,
+              shrink: resendShrink,
+              onAction: () => void this.#drain(),
+            },
+          ),
+        ],
+      }),
+      ...windowed.nodes,
+    ];
+    if (windowed.scrollBar !== undefined) children.push(windowed.scrollBar);
+    children.push(
+      actionBar([null, actionButton(t("ui.sheet.close", undefined, locale), "hindsight.sheet.cancel", { onAction: () => this.#close() })]),
+    );
+
     return el(
       "col",
       {
-        gap: "sm",
+        gap: () => this.#gap("sm"),
         role: `${SHEET_ROLE}.queue`,
-        children: [
-          el("row", {
-            gap: "md",
-            align: "center",
-            children: [
-              textNode(
-                [
-                  span(t("ui.sheet.queue.heading", undefined, locale), "muted"),
-                  span(` ${runtime?.queue.pendingPath ?? ".omp/retry-queue/pending"}`, "mono dim"),
-                ],
-                { truncate: "end", grow: 1 },
-              ),
-              actionButton(
-                () =>
-                  this.#draining()
-                    ? t("ui.sheet.queue.resending", undefined, locale)
-                    : t("ui.sheet.queue.resend", undefined, locale),
-                "hindsight.sheet.drain",
-                {
-                  icon: "refresh",
-                  busy: () => this.#draining(),
-                  disabled: () =>
-                    runtimeFor(this.ctx) === undefined
-                      ? t("ui.sheet.queue.runtimeMissing", undefined, locale)
-                      : this.#draining()
-                        ? t("ui.sheet.queue.resending", undefined, locale)
-                        : undefined,
-                  onAction: () => void this.#drain(),
-                },
-              ),
-            ],
-          }),
-          () => this.#buildQueueBody(),
-          actionBar([null, actionButton(t("ui.sheet.close", undefined, locale), "hindsight.sheet.cancel", { onAction: () => this.#close() })]),
-        ],
+        children,
       },
       "queue",
     );
   }
 
-  #buildQueueBody(): JSXNode {
-    const locale = this.#uiLocale();
+  #buildQueueItems(locale: Locale, innerWidth: number, maxItemRows: number | undefined): ScrollItem[] {
+    const isTerm = !nativeRendering();
     const snapshot = this.#queue();
     if (snapshot === null) {
-      return textNode(
-        [span(t("ui.sheet.queue.noRuntime", undefined, locale), "warning")],
-        { wrap: "word" },
-      );
+      const text = t("ui.sheet.queue.noRuntime", undefined, locale);
+      const cap = isTerm && maxItemRows !== undefined ? Math.max(1, maxItemRows) : undefined;
+      return [
+        {
+          key: "queue.noRuntime",
+          rows: isTerm ? Math.min(cap ?? Number.MAX_SAFE_INTEGER, Math.max(1, wrappedLines(text, innerWidth))) : 1,
+          node: textNode([span(text, "warning")], cap === undefined ? { wrap: "word" } : { wrap: "word", lines: cap }),
+        },
+      ];
     }
     if (snapshot.pending.length === 0 && snapshot.failed.length === 0 && snapshot.corrupt.length === 0) {
-      return el("col", {
-        gap: "xs",
-        role: `${SHEET_ROLE}.queue.empty`,
-        children: [
-          textNode([span(t("ui.sheet.queue.emptyTitle", undefined, locale), "strong")]),
-          textNode([span(t("ui.sheet.queue.emptyBody", undefined, locale), "muted")], { wrap: "word" }),
-        ],
-      });
+      const emptyBody = t("ui.sheet.queue.emptyBody", undefined, locale);
+      const children: JSXNode[] = [
+        textNode([span(t("ui.sheet.queue.emptyTitle", undefined, locale), "strong")], { truncate: "end" }),
+      ];
+      let rows = 1;
+      if (!isTerm || maxItemRows === undefined || maxItemRows >= 2) {
+        const bodyCap = isTerm && maxItemRows !== undefined ? Math.max(1, maxItemRows - 1) : undefined;
+        children.push(
+          textNode([span(emptyBody, "muted")], bodyCap === undefined ? { wrap: "word" } : { wrap: "word", lines: bodyCap }),
+        );
+        rows += isTerm ? Math.min(bodyCap ?? Number.MAX_SAFE_INTEGER, Math.max(1, wrappedLines(emptyBody, innerWidth))) : 1;
+      }
+      return [
+        {
+          key: "queue.empty",
+          rows,
+          node: el("col", {
+            gap: () => this.#gap("xs"),
+            role: `${SHEET_ROLE}.queue.empty`,
+            children,
+          }),
+        },
+      ];
     }
-    const items: JSXNode[] = [];
-    for (const entry of snapshot.pending) items.push(this.#buildQueueItem(entry, "pending"));
+    const items: ScrollItem[] = [];
+    for (const entry of snapshot.pending) items.push(this.#buildQueueItem(entry, "pending", innerWidth, maxItemRows));
     if (snapshot.failed.length > 0) {
-      items.push(textNode([span(t("ui.sheet.queue.failedHeader", undefined, locale), "warning strong")]));
-      for (const entry of snapshot.failed) items.push(this.#buildQueueItem(entry, "failed"));
+      items.push({
+        key: "queue.failed.header",
+        rows: 1,
+        node: textNode([span(t("ui.sheet.queue.failedHeader", undefined, locale), "warning strong")], { truncate: "end" }),
+      });
+      for (const entry of snapshot.failed) items.push(this.#buildQueueItem(entry, "failed", innerWidth, maxItemRows));
     }
     if (snapshot.corrupt.length > 0) {
-      items.push(textNode([span(t("ui.sheet.queue.corruptHeader", undefined, locale), "warning strong")]));
+      items.push({
+        key: "queue.corrupt.header",
+        rows: 1,
+        node: textNode([span(t("ui.sheet.queue.corruptHeader", undefined, locale), "warning strong")], { truncate: "end" }),
+      });
       for (const name of snapshot.corrupt) {
-        items.push(textNode([span(name, "mono")], { truncate: "middle" }));
+        items.push({
+          key: `queue.corrupt.${name}`,
+          rows: 1,
+          node: textNode([span(flattenInlineText(name), "mono")], { truncate: "middle" }),
+        });
       }
     }
     return items;
   }
 
-  #buildQueueItem(entry: QueuedRetry, section: "pending" | "failed"): UiNode<"col"> {
+  #buildQueueItem(
+    entry: QueuedRetry,
+    section: "pending" | "failed",
+    innerWidth: number,
+    maxRows: number | undefined,
+  ): ScrollItem {
     const locale = this.#uiLocale();
+    const isTerm = !nativeRendering();
     const path = buildPath("queue/:id", { id: entry.id });
     const children: JSXNode[] = [
       textNode(
@@ -833,12 +1340,27 @@ export class HindsightSheet {
         ],
         { truncate: "end" },
       ),
-      textNode([span(path, "link mono", { href: path })], { truncate: "end" }),
     ];
-    if (entry.lastError !== undefined && entry.lastError.length > 0) {
-      children.push(textNode([span(entry.lastError, "warning")], { wrap: "word" }));
+    let rows = 1;
+    if (!isTerm || maxRows === undefined || maxRows >= 2) {
+      children.push(textNode([span(path, "link mono", { href: path })], { truncate: "end" }));
+      rows += 1;
     }
-    return el("col", { gap: "xs", role: `${SHEET_ROLE}.queue.${section}`, children }, entry.id);
+    if (entry.lastError !== undefined && entry.lastError.length > 0 && (!isTerm || maxRows === undefined || maxRows >= 3)) {
+      const errorText = flattenInlineText(entry.lastError);
+      const errCap = isTerm
+        ? Math.max(1, Math.min(TERMINAL_ERROR_MAX_LINES, maxRows === undefined ? TERMINAL_ERROR_MAX_LINES : maxRows - 2))
+        : undefined;
+      children.push(
+        textNode([span(errorText, "warning")], errCap === undefined ? { wrap: "word" } : { wrap: "word", lines: errCap }),
+      );
+      rows += isTerm ? Math.min(errCap!, Math.max(1, wrappedLines(errorText, innerWidth))) : 1;
+    }
+    return {
+      key: `${section}.${entry.id}`,
+      rows,
+      node: el("col", { gap: () => this.#gap("xs"), role: `${SHEET_ROLE}.queue.${section}`, children }, entry.id),
+    };
   }
 
   dispose(): void {

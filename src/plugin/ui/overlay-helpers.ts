@@ -47,6 +47,67 @@ export function textNode(
   return el("text", { ...attrs, spans }, key);
 }
 
+export interface TerminalViewport {
+  size(): { readonly columns: number; readonly rows: number };
+}
+
+/** Terminal display width of plain text (ASCII, CJK, emoji) without deep pi-tui subpath imports. */
+export function displayWidth(text: string): number {
+  if (text.length === 0) return 0;
+  if (typeof Bun !== "undefined" && typeof Bun.stringWidth === "function") return Bun.stringWidth(text);
+  return text.length;
+}
+
+/** Collapse newlines and runs of whitespace into a single space for single-line terminal cells. */
+export function flattenInlineText(text: string | null | undefined): string {
+  return typeof text === "string" ? text.replace(/\s+/g, " ").trim() : "";
+}
+
+/** Terminal cell width of a `<button>` painted as `[ <icon?> <label> ]`. */
+export function buttonWidth(label: string, icon?: string): number {
+  const iconCols = icon !== undefined && icon.length > 0 ? 2 : 0;
+  return displayWidth(label) + iconCols + 4;
+}
+
+/** Conservative wrapped row count of `text` inside `width` terminal columns. */
+export function wrappedLines(text: string, width: number): number {
+  const maxCols = Math.max(1, Math.floor(width));
+  if (text.length === 0) return 0;
+  let total = 0;
+  for (const rawLine of text.split("\n")) {
+    const line = rawLine.replace(/\t/g, "    ");
+    if (line.length === 0) {
+      total += 1;
+      continue;
+    }
+    let rows = 1;
+    let col = 0;
+    for (const token of line.match(/\s+|[^\s]+/g) ?? []) {
+      const tokenWidth = displayWidth(token);
+      if (col > 0 && col + tokenWidth > maxCols) {
+        rows += 1;
+        col = 0;
+        if (/^\s+$/.test(token)) continue;
+      }
+      if (tokenWidth <= maxCols) {
+        col += tokenWidth;
+        continue;
+      }
+      for (const ch of token) {
+        const chWidth = displayWidth(ch);
+        if (col > 0 && col + chWidth > maxCols) {
+          rows += 1;
+          col = chWidth;
+        } else {
+          col += chWidth;
+        }
+      }
+    }
+    total += rows;
+  }
+  return total;
+}
+
 export interface ActionButtonOptions {
   readonly key?: string;
   readonly tone?: Reactive<"accent" | "error" | undefined>;
@@ -55,6 +116,7 @@ export interface ActionButtonOptions {
   readonly disabled?: Reactive<string | boolean | undefined>;
   readonly busy?: Reactive<boolean | undefined>;
   readonly icon?: string;
+  readonly shrink?: Reactive<number | undefined>;
   readonly onAction?: () => void;
 }
 
@@ -95,6 +157,7 @@ export function actionButton(
           disabled: () => resolvedDisabled(),
           busy: () => (resolvedBusy() ? true : undefined),
           href: options.href,
+          shrink: options.shrink,
           onAction,
         },
         key,
@@ -115,6 +178,7 @@ export function actionButton(
         title: resolvedTitle,
         tone: resolvedTone,
         href: options.href,
+        shrink: options.shrink,
         onAction,
         children,
       },

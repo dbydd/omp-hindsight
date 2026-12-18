@@ -1,6 +1,6 @@
 {
   "name": "@dbydd/omp-hindsight",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "main": "./src/index.ts",
   "description": "Hindsight memory plugin for oh-my-pi (omp): virtual hindsight:// resource tree, direct-first typed tool, and native task-based memory recall.",

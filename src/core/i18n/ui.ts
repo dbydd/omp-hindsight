@@ -38,11 +38,11 @@ export const uiEn = {
   "ui.status.queueTitle": "View the local retry queue",
 
   // ── 召回卡片 ──────────────────────────────────────────────
-  "ui.message.antiPattern": "Anti-pattern:",
+  "ui.message.antiPattern": "Anti-pattern: ",
   "ui.message.unknownType": "unknown",
   "ui.message.memoryTitle": "Hindsight memory",
   "ui.message.bankSuffix": " · bank: {banks}",
-  "ui.message.query": "Query:",
+  "ui.message.query": "Query: ",
   "ui.message.recallTitle": "Hindsight recall",
   "ui.message.anchorSuffix": " · {anchor}",
   "ui.message.recallFallback": "recall",
@@ -60,6 +60,9 @@ export const uiEn = {
   "ui.sheet.tab.config": "Configuration",
   "ui.sheet.tab.queue": "Retry Queue",
   "ui.sheet.footer": "Esc closes · Tab switches field · Ctrl+Enter saves",
+  "ui.sheet.scroll.range": "{from}-{to} / {total} (↑/↓ scroll)",
+  "ui.sheet.scroll.upTitle": "Scroll up",
+  "ui.sheet.scroll.downTitle": "Scroll down",
   "ui.sheet.openFailed": "Failed to open the Hindsight console: {error}",
   "ui.sheet.configIntro":
     "Saving writes the project's .omp/omp-hindsight.json and rebuilds the runtime in place.",
@@ -202,6 +205,9 @@ export const uiZh = {
   "ui.sheet.tab.config": "配置",
   "ui.sheet.tab.queue": "重试队列",
   "ui.sheet.footer": "Esc 关闭 · Tab 切换字段 · Ctrl+Enter 保存",
+  "ui.sheet.scroll.range": "第 {from}-{to} / {total} 项（↑/↓ 滚动）",
+  "ui.sheet.scroll.upTitle": "向上滚动",
+  "ui.sheet.scroll.downTitle": "向下滚动",
   "ui.sheet.openFailed": "打开 Hindsight 控制台失败：{error}",
   "ui.sheet.configIntro": "保存后会写入项目配置 .omp/omp-hindsight.json 并立即生效。",
 
